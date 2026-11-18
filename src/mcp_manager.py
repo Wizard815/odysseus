@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import asyncio 
+import contextlib
 from typing import Any, Dict, List, Optional, Set, Tuple
 from src.database import McpServer, SessionLocal
 
@@ -498,21 +499,30 @@ class McpManager:
                 }
 
             stack = AsyncExitStack()
-            if headers:
-                _http_client = httpx2.AsyncClient(headers=headers)
-            else:
-                provider = build_provider(server_id, url, on_redirect=_on_redirect)
-                _http_client = httpx2.AsyncClient(auth=provider)
-            transport = await stack.enter_async_context(
-                streamable_http_client(url, http_client=_http_client)
-            )
-            # mcp>=2.0 yields (read_stream, write_stream) only; the session-id
-            # getter that used to be a third element is gone.
-            read_stream, write_stream = transport
-            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-            await _open_mcp_session(session)
+            try:
+                if headers:
+                    _http_client = httpx2.AsyncClient(headers=headers)
+                else:
+                    provider = build_provider(server_id, url, on_redirect=_on_redirect)
+                    _http_client = httpx2.AsyncClient(auth=provider)
+                transport = await stack.enter_async_context(
+                    streamable_http_client(url, http_client=_http_client)
+                )
+                # mcp>=2.0 yields (read_stream, write_stream) only; the session-id
+                # getter that used to be a third element is gone.
+                read_stream, write_stream = transport
+                session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+                await _open_mcp_session(session)
 
-            tools_result = await session.list_tools()
+                tools_result = await session.list_tools()
+            except BaseException:
+                # Close the half-open transport here, in the task that entered
+                # it. Left for the garbage collector, its AnyIO cancel scope is
+                # exited from the wrong task and the event loop keeps spinning
+                # (#5518). Its own teardown error would only mask the real one.
+                with contextlib.suppress(Exception):
+                    await stack.aclose()
+                raise
             tools = []
             for tool in tools_result.tools:
                 tools.append({
@@ -1122,8 +1132,11 @@ class McpManager:
                     qualified.add(f"mcp__{server_id}__{tool['name']}")
         return disabled_map, qualified
 
-    def is_builtin(self, server_id: str) -> bool:
+    @staticmethod
+    def is_builtin(server_id: str) -> bool:
         """Check if a server is a built-in (auto-registered) server."""
+        if not isinstance(server_id, str):
+            return False
         return server_id.startswith("builtin_") or server_id in {
             "image_gen",
             "memory",
