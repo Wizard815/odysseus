@@ -742,6 +742,18 @@ def test_admin_inventory_reads_are_classified_as_private_reads(tool_name, action
     assert capabilities.effects == frozenset({ToolEffect.READ_PRIVATE})
 
 
+def test_manage_mcp_list_stays_available_after_external_untrusted_context():
+    context = ToolRunSecurityContext(external_untrusted_context_seen=True)
+
+    assert context.decision_for("manage_mcp", '{"action":"list"}').allowed is True
+    assert context.decision_for("manage_mcp", '{"action":"list_tools"}').allowed is True
+    # Mutating/destructive manage_mcp actions, and other admin inventories
+    # such as manage_tokens, stay gated.
+    assert context.decision_for("manage_mcp", '{"action":"reconnect"}').allowed is False
+    assert context.decision_for("manage_mcp", '{"action":"delete"}').allowed is False
+    assert context.decision_for("manage_tokens", '{"action":"list"}').allowed is False
+
+
 def test_ambiguous_private_manager_action_fails_high():
     capabilities = capabilities_for_action("manage_notes", "not json")
 
