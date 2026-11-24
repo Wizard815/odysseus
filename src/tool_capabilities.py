@@ -836,6 +836,17 @@ class ToolRunSecurityContext:
         if not self.external_untrusted_context_seen:
             return ToolGateDecision(True)
 
+        # Listing which MCP servers/tools are already connected discloses no
+        # secret values (tokens live behind manage_tokens, which stays gated)
+        # and is the same "integrations"/"mcp tools" control-plane metadata
+        # this gate already trusts elsewhere, so it should not go stale for the
+        # rest of a run just because unrelated untrusted content showed up.
+        if tool_name == "manage_mcp" and _action_from_content(tool_name, content) in {
+            "list",
+            "list_tools",
+        }:
+            return ToolGateDecision(True)
+
         # Skills and other server-owned descriptors are control-plane metadata
         # rather than external result content; web/document/tool-result taint
         # still gates actions that can mutate state or execute code.
