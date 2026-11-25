@@ -1,0 +1,35 @@
+# Homelab override: Odysseus talks to its models through Argos, the model hub,
+# so every call shows up in Argos' metrics and captures.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.argos.yml up -d
+#
+# A separate file so syncing this fork with upstream never conflicts with it.
+#
+# What it changes:
+# - joins the shared ai_net network, so the name "argos" resolves;
+# - makes Argos the primary model host. Model discovery scans that host's
+#   well-known ports, 8080 among them, and finds Argos' /v1/models there.
+#
+# What goes wrong:
+# - Discovery sends no API key. If Argos has apiKeys set, it answers 401 and no
+#   models appear: add Argos in Settings with a key instead, or leave apiKeys off
+#   for ai_net.
+# - Do not set OPENAI_API_KEY for Argos: Odysseus treats it as a cloud OpenAI key
+#   and lists OpenAI's models.
+# - Discovery can still find other servers (Tailscale peers, LLM_HOSTS,
+#   OLLAMA_BASE_URL). Calls to those models skip Argos, so leave them unset or
+#   stop those servers.
+# - Embeddings: EMBEDDING_URL stays unset here, so RAG uses the in-process
+#   FastEmbed model. Point it at http://argos:8080/v1/embeddings once Argos
+#   serves an embedding model.
+services:
+  odysseus:
+    environment:
+      - LLM_HOST=${LLM_HOST:-argos}
+    networks:
+      - default
+      - ai_net
+
+networks:
+  ai_net:
+    external: true    # docker network create ai_net, if Argos is not running yet
