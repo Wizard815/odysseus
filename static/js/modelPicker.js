@@ -435,6 +435,11 @@ function _initModelPickerDropdown() {
     return _PROVIDER_ALIAS[slug] || slug;
   }
   const _collapsedProviders = new Set(_loadList('odysseus-model-collapsed'));
+  // folders inside an endpoint whose open/closed state was flipped from the default
+  const _flippedFolders = new Set(_loadList('odysseus-model-folders'));
+  function _folderParts(mid) {
+    return String(mid || '').split('/').filter(Boolean);
+  }
   let _justExpandedProvider = null;
 
   function _populate(filter) {
@@ -478,7 +483,7 @@ function _initModelPickerDropdown() {
       empty.textContent = text;
       listEl.appendChild(empty);
     }
-    function _addRow(m, { inGroup = false } = {}) {
+    function _addRow(m, { inGroup = false, note = '' } = {}) {
       const row = document.createElement('div');
       row.className = 'model-switch-item';
       if (m.stale) {
@@ -499,7 +504,7 @@ function _initModelPickerDropdown() {
       nameSpan.textContent = m.display;
       // Long model names are clipped with ellipsis — expose the full name on
       // hover so the suffix/variant tag is still discoverable (#1982).
-      nameSpan.title = m.display;
+      nameSpan.title = m.display + (m.mid && m.mid !== m.display ? `\n${m.mid}` : '');
       row.appendChild(nameSpan);
       // Offline state is already conveyed by the row's reduced opacity —
       // a redundant "offline" pill on top of that just added clutter.
@@ -510,7 +515,7 @@ function _initModelPickerDropdown() {
       // Don't show endpoint name if it matches the model name (local self-hosted)
       // or if it's already rendered under its endpoint group header
       const _epDisplay = (!inGroup && m.epName && !m.display.toLowerCase().includes(m.epName.toLowerCase().split('/').pop())) ? m.epName : '';
-      epSpan.textContent = _epDisplay;
+      epSpan.textContent = note || _epDisplay;
       row.appendChild(epSpan);
 
       // Inline favorite button — toggles favorite, never picks the model.
@@ -587,7 +592,12 @@ function _initModelPickerDropdown() {
       if (!isCollapsed) {
         const group = document.createElement('div');
         group.className = 'mp-provider-group' + (_justExpandedProvider === provider ? ' mp-just-expanded' : '');
-        models.forEach(m => {
+        // Names with folders in them (Argos's "server/family/model/profile"
+        // list) nest; plain names, and "vendor/model" names, stay flat.
+        const nested = models.filter(m => _folderParts(m.mid).length >= 3);
+        const flat = nested.length ? models.filter(m => _folderParts(m.mid).length < 3) : models;
+        if (nested.length) _renderFolders(group, provider, nested, [], isSearch);
+        flat.forEach(m => {
           _addRow(m, { inGroup: true });
           // Move the just-appended row into the group container
           group.appendChild(listEl.lastElementChild);
@@ -595,6 +605,75 @@ function _initModelPickerDropdown() {
         listEl.appendChild(group);
         if (_justExpandedProvider === provider) _justExpandedProvider = null;
       }
+    }
+
+    // Folders inside an endpoint: Argos can name its models
+    // "<server>/<family>/<model>/<profile>" (llamacpp-rocm/gemma/gemma-4-e4b/chat),
+    // because an OpenAI /v1/models list has no field for groups. Each part but
+    // the last becomes a folder; the last is the row. A model with one profile
+    // is shown as one row (its model name on the right) instead of a folder.
+    // Server and family folders start open, model folders closed; clicking
+    // flips that and the flip is remembered.
+    function _renderFolders(parentEl, provider, models, path, isSearch) {
+      const depth = path.length;
+      const leaves = [];
+      const folders = new Map();
+      models.forEach(m => {
+        const parts = _folderParts(m.mid);
+        if (parts.length - 1 <= depth) { leaves.push(m); return; }
+        const k = parts[depth];
+        if (!folders.has(k)) folders.set(k, []);
+        folders.get(k).push(m);
+      });
+      const indent = (d) => `${8 + d * 12}px`;
+      [...folders.keys()].sort((a, b) => a.localeCompare(b)).forEach(k => {
+        const items = folders.get(k);
+        const sub = [...path, k];
+        // the last folder level holds the rows themselves
+        const isModelLevel = items.every(m => _folderParts(m.mid).length - 1 === depth + 1);
+        if (isModelLevel && items.length === 1) {
+          _addRow(items[0], { inGroup: true, note: k });
+          const row = listEl.lastElementChild;
+          row.style.paddingLeft = indent(depth + 1);
+          parentEl.appendChild(row);
+          return;
+        }
+        const key = `${provider}::${sub.join('/')}`;
+        const flipped = _flippedFolders.has(key);
+        const open = isSearch || (isModelLevel ? flipped : !flipped);
+        const header = document.createElement('div');
+        header.className = 'mp-provider-header mp-folder-header';
+        header.style.paddingLeft = indent(depth);
+        header.setAttribute('role', 'button');
+        header.setAttribute('aria-expanded', open ? 'true' : 'false');
+        header.innerHTML =
+          `<svg class="mp-provider-chevron${open ? '' : ' collapsed'}" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'mp-provider-name';
+        nameSpan.textContent = k;
+        header.appendChild(nameSpan);
+        const countSpan = document.createElement('span');
+        countSpan.className = 'mp-provider-count';
+        countSpan.textContent = String(items.length);
+        header.appendChild(countSpan);
+        header.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (isSearch) return;
+          if (_flippedFolders.has(key)) _flippedFolders.delete(key); else _flippedFolders.add(key);
+          _saveList('odysseus-model-folders', [..._flippedFolders]);
+          const st = listEl.scrollTop;
+          _populate(search ? search.value : '');
+          listEl.scrollTop = st;
+        });
+        parentEl.appendChild(header);
+        if (open) _renderFolders(parentEl, provider, items, sub, isSearch);
+      });
+      leaves.forEach(m => {
+        _addRow(m, { inGroup: true });
+        const row = listEl.lastElementChild;
+        row.style.paddingLeft = indent(depth);
+        parentEl.appendChild(row);
+      });
     }
 
     // ── Search mode: grouped, filtered results across the whole catalog ──
