@@ -630,7 +630,8 @@ function _initModelPickerDropdown() {
         const items = folders.get(k);
         const sub = [...path, k];
         // the last folder level holds the rows themselves
-        const isModelLevel = items.every(m => _folderParts(m.mid).length - 1 === depth + 1);
+        // (server and family are the first two folders; a third is the model)
+        const isModelLevel = depth >= 2 && items.every(m => _folderParts(m.mid).length - 1 === depth + 1);
         if (isModelLevel && items.length === 1) {
           _addRow(items[0], { inGroup: true, note: k });
           const row = listEl.lastElementChild;
