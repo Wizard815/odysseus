@@ -634,6 +634,61 @@ def _hidden_model_ids(ep: Any) -> set:
     return set(_parse_model_list(getattr(ep, "hidden_models", None)))
 
 
+def _is_argos_endpoint(base_url: str) -> bool:
+    """Whether an endpoint is Argos: its host says argos, or it is the Argos URL set on the Argos page."""
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    if "argos" in host:
+        return True
+    try:
+        from src.settings import get_setting
+        argos = str(get_setting("argos_url", "") or "").strip()
+        return bool(argos) and (urlparse(argos).hostname or "").lower() == host and bool(host) \
+            and urlparse(argos).port == urlparse(base_url).port
+    except Exception:
+        return False
+
+
+def _argos_remap_pins(pinned: List[str], cached: List[str]) -> List[str]:
+    """Argos renames what it lists (model--profile -> its profile name -> server/family/profile) and hides base
+    models. Every old name still works there, but a pin saved under one would stay in this list for ever as a
+    second copy. So each pin becomes the name Argos lists now, and a pin Argos no longer lists is dropped."""
+    live = list(dict.fromkeys(cached))
+    if not live:
+        return pinned
+    live_set = set(live)
+    by_full: Dict[str, str] = {}
+    by_last: Dict[str, List[str]] = {}
+    for name in live:
+        parts = name.split("/")
+        if len(parts) >= 4:
+            by_full[f"{parts[-2]}--{parts[-1]}"] = name
+        last = parts[-1]
+        if "--" in last and len(parts) < 3:
+            last = last.split("--", 1)[1]
+        by_last.setdefault(last, []).append(name)
+        if len(parts) < 3 and "--" in name:
+            by_full[name] = name
+    out: List[str] = []
+    for pin in pinned:
+        new = None
+        if pin in live_set:
+            new = pin
+        elif pin.split("/")[-1] in by_full or pin in by_full:
+            new = by_full.get(pin) or by_full.get(pin.split("/")[-1])
+        else:
+            label = pin.split("/")[-1]
+            if "--" in label:
+                label = label.split("--", 1)[1]
+            found = by_last.get(label) or []
+            new = found[0] if len(found) == 1 else None
+        if new and new not in out:
+            out.append(new)
+    return out
+
+
 def _is_ollama_base(base_url: str) -> bool:
     try:
         parsed = urlparse(base_url)
@@ -1441,6 +1496,8 @@ def _picker_models_for_endpoint(ep, base_url: str, kind: str):
     if _picker_requires_pinning(base_url, kind):
         if not _has_explicit_pinned_models(ep):
             pinned = _legacy_visible_api_models(ep)
+        if pinned and _is_argos_endpoint(base_url):
+            pinned = _argos_remap_pins(pinned, _cached_model_ids(ep))
         return pinned, pinned
     return _visible_models(
         _cached_model_ids(ep),
@@ -2093,6 +2150,11 @@ def setup_model_routes(model_discovery):
                 kind = _effective_endpoint_kind(r, base)
                 visible, pinned = _picker_models_for_endpoint(r, base, kind)
                 if _picker_requires_pinning(base, kind) and pinned and not _has_explicit_pinned_models(r):
+                    r.pinned_models = json.dumps(pinned)
+                    upgraded_legacy_pins = True
+                elif _picker_requires_pinning(base, kind) and _is_argos_endpoint(base) \
+                        and pinned != _normalize_model_ids(getattr(r, "pinned_models", None)):
+                    # Argos renamed or stopped listing some pinned models: save the tidied list
                     r.pinned_models = json.dumps(pinned)
                     upgraded_legacy_pins = True
                 is_featherless = _host_match(base, "featherless.ai") or _safe_detect_provider(base) == "featherless"
