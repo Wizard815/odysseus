@@ -369,6 +369,9 @@ async def test_skill_test_uses_registered_runtime_credentials(skill_test_route, 
         headers = {"anthropic-version": "2023-06-01"}
         if server_key:
             headers["x-api-key"] = server_key
+    from src.llm_core import _is_self_hosted_openai_compatible
+    if endpoint_id == "local" and _is_self_hosted_openai_compatible(base):
+        headers["X-Argos-App"] = "Odysseus"  # self-hosted servers hear the app's name (Argos); not a credential
     probe.assert_called_once_with(chat_url, headers=headers)
     assert run.await_args.args[4:8] == (chat_url, "model", headers, "alice")
     assert skills_routes._skill_test_jobs[("alice", "skill")]["_run"]["headers"] == headers

@@ -114,10 +114,20 @@ class EmbeddingClient:
                 return self._post_embeddings([trimmed])
             raise
 
+    def _headers(self) -> dict:
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            from src.llm_core import _is_self_hosted_openai_compatible
+            if _is_self_hosted_openai_compatible(self.url):
+                headers["X-Argos-App"] = "Odysseus"  # Argos shows usage per app; other servers ignore it
+        except Exception:
+            pass
+        return headers
+
     def _post_embeddings(self, batch: List[str]) -> List[List[float]]:
         resp = self._client.post(
             self.url,
-            headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+            headers=self._headers(),
             json={"input": batch, "model": self.model},
         )
         resp.raise_for_status()
