@@ -15,6 +15,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from services.memory.skill_format import slugify
 from services.memory.skills import SkillsManager
 from src.auth_helpers import get_current_user
 from services.skills import evaluation as _evaluation
@@ -374,7 +375,8 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         try:
             from src.agent_loop import TOOL_SECTIONS, get_builtin_overrides
         except Exception as e:
-            return {"builtin": [], "count": 0, "error": str(e)}
+            from core.log_safety import safe_error_message
+            return {"builtin": [], "count": 0, "error": safe_error_message("Failed to load built-in skills", e, logger=logger)}
 
         overrides = get_builtin_overrides()
         out = []
@@ -606,7 +608,7 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         task = (body.get("task") or "").strip()
         from src.agent_runtime.authority import RequestAuthority, request_authority_for_http
         request_authority = (request_authority_for_http(request, task, owner=user)
-                             if task else RequestAuthority.empty(owner=user))
+                             if task else RequestAuthority.admitted_empty(owner=user))
 
         skills = skills_manager.load(owner=user)
         match = next((s for s in skills if s.get("name") == skill_id or s.get("id") == skill_id), None)
@@ -836,6 +838,10 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
         updates = body.dict(exclude_none=True)
         if not updates:
             return {"ok": True}
+        if "name" in updates:
+            new_name = slugify(updates["name"] or match.get("name"))
+            if new_name != match.get("name") and skills_manager.has_skill(new_name, owner=user):
+                raise HTTPException(409, f"A skill named '{new_name}' already exists")
         ok = skills_manager.update_skill(match.get("name"), updates, owner=user)
         if not ok:
             raise HTTPException(404, "Skill not found")
