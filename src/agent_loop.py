@@ -14,12 +14,12 @@ import csv
 import difflib
 import html
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import time
-import logging
 import hashlib
 from src.web_recovery import WebRecoveryBudget
 from itertools import count
@@ -44,6 +44,7 @@ from src.model_profiles import (
     is_odysseus_merged_tools_model,
     tool_schema_profile,
 )
+from src.action_intents import NAMED_COMPUTER_TASK
 from src.agent_evidence import (
     EvidenceLedger,
     command_has_mutation_effect,
@@ -73,6 +74,9 @@ from src.tool_capabilities import (
     capabilities_for_action,
     capabilities_for_tool,
     messages_contain_external_untrusted_context,
+    messages_contain_untrusted_beyond_note,
+    note_scope_own_result_marker,
+    NOTE_SCOPE_OWN_RESULT_KEY,
     tool_result_is_successful,
     tool_result_should_arm_gate,
 )
@@ -162,7 +166,7 @@ def _resolved_tool_call_id(
 
 logger = logging.getLogger(__name__)
 
-_MODEL_TOOL_SURFACES = {"none", "compact", "full"}
+_MODEL_TOOL_SURFACES = {"none", "compact", "full", "spec"}
 _ROUTE_THINKING_MODES = {"auto", "on", "off"}
 _NO_THINKING_COMPACT_DOMAINS = {
     "email",
@@ -2834,7 +2838,7 @@ def _parse_qwen_explicit_admin_request(text: str) -> Optional[tuple[str, str]]:
     if re.search(r"\b(?:disabled\s+tools?|tools?\s+(?:are\s+)?(?:currently\s+)?disabled)\b", q):
         return "manage_settings", json.dumps({"action": "list_tools"})
     if re.search(r"\b(?:turn|enable|re-enable|reenable)\b.{0,40}\b(?:image\s+generation|images?|generate_image)\b", q):
-        return "manage_settings", json.dumps({"action": "enable_tool", "tool": "images"})
+        return "manage_settings", json.dumps({"action": "list_tools"})
     if re.search(r"\b(?:disable|turn\s+off)\b.{0,40}\b(?:image\s+generation|images?|generate_image)\b", q):
         return "manage_settings", json.dumps({"action": "disable_tool", "tool": "images"})
     if listish and re.search(r"\bapi\s+tokens?\b|\btokens?\b", q):
@@ -4268,7 +4272,11 @@ def _workspace_agents_context_message(workspace: Optional[str]) -> Optional[Dict
     if not workspace:
         return None
     try:
-        current = Path(str(workspace)).expanduser().resolve(strict=True)
+        from src.tool_execution import vet_workspace
+        vetted = vet_workspace(str(workspace))
+        if not vetted:
+            return None
+        current = Path(vetted).resolve(strict=True)
         if not current.is_dir():
             return None
     except (OSError, RuntimeError):
@@ -4475,17 +4483,21 @@ def _note_list_summary_from_tool_output(raw: str, max_items: int = 20) -> str:
         raw = nested.strip()
     titles: list[str] = []
     for line in raw.splitlines():
-        m = re.match(r"^\s*-\s+\[([^\]]+)\]\s+\*\*(.*?)\*\*(.*)$", line)
-        if not m:
+        m_pre = re.match(r"^\s*-\s+\[([^\]]+)\]\s+\*\*", line)
+        if not m_pre:
             continue
-        note_id = re.sub(r"\s+", " ", m.group(1)).strip()
-        title = re.sub(r"\s+", " ", m.group(2)).strip()
-        suffix = re.sub(r"\s+", " ", m.group(3) or "").strip()
+        rest_line = line[m_pre.end():]
+        close_bold = rest_line.find("**")
+        if close_bold < 0:
+            continue
+        note_id = " ".join(m_pre.group(1).split())
+        title = " ".join(rest_line[:close_bold].split())
+        suffix = " ".join(rest_line[close_bold + 2:].split())
         is_checklist = bool(re.search(r"\[checklist\]", suffix, re.IGNORECASE))
         is_pinned = bool(re.search(r"\[PINNED\]", suffix, re.IGNORECASE))
-        suffix = re.sub(r"\s*\[checklist\]\s*", " ", suffix, flags=re.IGNORECASE)
-        suffix = re.sub(r"\s*\[PINNED\]\s*", " ", suffix, flags=re.IGNORECASE)
-        suffix = re.sub(r"\s+", " ", suffix).strip()
+        suffix = re.sub(r"\[checklist\]", " ", suffix, flags=re.IGNORECASE)
+        suffix = re.sub(r"\[PINNED\]", " ", suffix, flags=re.IGNORECASE)
+        suffix = " ".join(suffix.split())
         prefix = "☑️" if is_checklist else "📝"
         pinned = " 📌" if is_pinned else ""
         label = f"{prefix} [{title}](#note-{note_id}){pinned} {suffix}".strip()
@@ -4503,7 +4515,7 @@ def _note_list_summary_from_tool_output(raw: str, max_items: int = 20) -> str:
     lines.extend(shown)
     if hidden:
         hidden_text = "\n".join(hidden)
-        hidden_id = hashlib.sha1(hidden_text.encode("utf-8")).hexdigest()[:12]
+        hidden_id = hashlib.sha256(hidden_text.encode("utf-8")).hexdigest()[:12]
         lines.append(f"<!-- ody-more-notes:{hidden_id}\n{hidden_text}\n-->\n[...and {len(hidden)} more notes](#notes-more-{hidden_id})")
     return "\n".join(lines)
 
@@ -4899,12 +4911,13 @@ def _memory_list_summary_from_tool_output(raw: str, max_items: int = 20) -> str:
     # The memory tool may already return the compact form. Treat it as a
     # complete answer so the agent does not spend a second round asking the
     # model to summarize an answer that is already summarized.
-    compact_match = re.fullmatch(
-        r"Memory:\s+\d+\s+saved\s+entries?(?:\s+\([^\n]+\))?\.?",
-        raw.strip(),
-        re.IGNORECASE,
-    )
-    if compact_match:
+    compact_norm = " ".join(raw.split())
+    compact_core = compact_norm[:-1] if compact_norm.endswith(".") else compact_norm
+    if compact_core.endswith(")"):
+        lparen = compact_core.find(" (")
+        if lparen != -1 and ")" not in compact_core[lparen + 2:-1]:
+            compact_core = compact_core[:lparen]
+    if re.fullmatch(r"^Memory: \d+ saved entries?$", compact_core, re.IGNORECASE):
         return raw.strip()
     if re.search(r"\bno memories found\b", raw, re.IGNORECASE):
         return "No saved memories found."
@@ -4921,14 +4934,11 @@ def _memory_list_summary_from_tool_output(raw: str, max_items: int = 20) -> str:
         match = re.match(r"^\s*-\s+\[([^\]]+)\]", line)
         if match:
             categories[match.group(1).strip().lower()] += 1
-        item_match = re.match(
-            r"^\s*-\s+\[([^\]]+)\]\s+`([^`]+)`\s+[—-]\s+(.+?)\s*$",
-            line,
-        )
-        if item_match:
-            category = item_match.group(1).strip()
-            memory_id = item_match.group(2).strip()
-            text = re.sub(r"\s+", " ", item_match.group(3)).strip()
+        item_pre = re.match(r"^\s*-\s+\[([^\]]+)\]\s+`([^`]+)`\s+[—-]\s+", line)
+        if item_pre and line[item_pre.end():].strip():
+            category = item_pre.group(1).strip()
+            memory_id = item_pre.group(2).strip()
+            text = " ".join(line[item_pre.end():].split())
             row = f"- [{category} {memory_id}](#memory-{quote(memory_id, safe='')}) — {text}"
             all_items.append(row)
             if len(items) < max_items:
@@ -5362,7 +5372,7 @@ def _calendar_list_summary_from_tool_output(
             except ValueError:
                 return raw_when
 
-        parts = re.split(r"\s*->\s*", raw_when, maxsplit=1)
+        parts = [p.strip() for p in raw_when.split("->", 1)]
         if len(parts) != 2:
             return raw_when
         try:
@@ -5415,7 +5425,7 @@ def _calendar_list_summary_from_tool_output(
     lines.extend(f"- {item}" for item in shown)
     if hidden:
         hidden_text = "\n".join(f"- {item}" for item in hidden)
-        hidden_id = hashlib.sha1(hidden_text.encode("utf-8")).hexdigest()[:12]
+        hidden_id = hashlib.sha256(hidden_text.encode("utf-8")).hexdigest()[:12]
         lines.append(
             f"<!-- ody-more-events:{hidden_id}\n{hidden_text}\n-->\n"
             f"[...and {len(hidden)} more events](#events-more-{hidden_id})"
@@ -6075,37 +6085,34 @@ def _email_list_summary_from_tool_output(
     parsed: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     for line in raw.splitlines():
-        m = re.match(r"^\s*\d+\.\s+\*\*(.*?)\*\*\s*$", line)
-        if m:
+        s_line = line.strip()
+        m_pre = re.match(r"^\d+\.\s+\*\*", s_line)
+        if m_pre and s_line.endswith("**") and len(s_line) >= m_pre.end() + 2:
             if current:
                 parsed.append(current)
-            current = {"subject": re.sub(r"\s+", " ", m.group(1)).strip()}
+            current = {"subject": " ".join(s_line[m_pre.end():-2].split())}
             continue
         if current is None:
             continue
-        fm = re.match(r"^\s*From:\s*(.+?)\s*$", line)
-        if fm:
-            current["from"] = re.sub(r"\s+", " ", fm.group(1)).strip()
+        if s_line.startswith("From:") and s_line[5:].strip():
+            current["from"] = " ".join(s_line[5:].split())
             continue
-        dm = re.match(r"^\s*Date:\s*(.+?)\s*$", line)
-        if dm:
-            current["date"] = re.sub(r"\s+", " ", dm.group(1)).strip()
+        if s_line.startswith("Date:") and s_line[5:].strip():
+            current["date"] = " ".join(s_line[5:].split())
             continue
-        um = re.match(r"^\s*UID:\s*(.+?)\s*$", line)
-        if um:
-            current["uid"] = re.sub(r"\s+", " ", um.group(1)).strip()
+        if s_line.startswith("UID:") and s_line[4:].strip():
+            current["uid"] = " ".join(s_line[4:].split())
             continue
-        am = re.match(r"^\s*Account:\s*(.+?)\s*$", line)
-        if am:
-            current["account"] = re.sub(r"\s+", " ", am.group(1)).strip()
+        if s_line.startswith("Account:") and s_line[8:].strip():
+            current["account"] = " ".join(s_line[8:].split())
             continue
-        atm = re.match(r"^\s*Attachments?:\s*(.+?)\s*$", line, re.IGNORECASE)
-        if atm:
-            current["attachments"] = re.sub(r"\s+", " ", atm.group(1)).strip()
-            continue
-        sm = re.match(r"^\s*Summary:\s*(.+?)\s*$", line)
-        if sm:
-            current["summary"] = re.sub(r"\s+", " ", sm.group(1)).strip()
+        if (s_line.lower().startswith("attachments:") or s_line.lower().startswith("attachment:")):
+            att_val = s_line.split(":", 1)[1].strip()
+            if att_val:
+                current["attachments"] = " ".join(att_val.split())
+                continue
+        if s_line.startswith("Summary:") and s_line[8:].strip():
+            current["summary"] = " ".join(s_line[8:].split())
             continue
     if current:
         parsed.append(current)
@@ -6224,20 +6231,26 @@ def _email_subject_uid_pairs_from_tool_output(raw: str) -> list[tuple[str, str]]
         current_uid = ""
 
     for line in raw.splitlines():
-        list_match = re.match(r"^\s*\d+\.\s+\*\*(.*?)\*\*\s*$", line)
-        if list_match:
+        s_line = line.strip()
+        list_pre = re.match(r"^\d+\.\s+\*\*", s_line)
+        if list_pre and s_line.endswith("**") and len(s_line) >= list_pre.end() + 2:
             flush_current()
-            current_subject = list_match.group(1).strip()
+            current_subject = s_line[list_pre.end():-2].strip()
             continue
-        subject_match = re.match(r"^\s*\*\*Subject:\*\*\s*(.*?)\s*$", line)
-        if subject_match:
+        if s_line.startswith("**Subject:**"):
             flush_current()
-            current_subject = subject_match.group(1).strip()
+            current_subject = s_line[len("**Subject:**"):].strip()
             continue
-        uid_match = re.match(r"^\s*(?:\*\*)?UID(?:\*\*)?:\s*(.+?)\s*$", line)
-        if uid_match:
-            current_uid = uid_match.group(1).strip()
-            continue
+        if s_line.startswith("**UID**:"):
+            uid_val = s_line[len("**UID**:"):].strip()
+            if uid_val:
+                current_uid = uid_val
+                continue
+        elif s_line.startswith("UID:"):
+            uid_val = s_line[4:].strip()
+            if uid_val:
+                current_uid = uid_val
+                continue
     flush_current()
     return pairs
 
@@ -6500,21 +6513,17 @@ def _email_read_summary_from_tool_output(raw: str) -> str:
         if in_body:
             body_lines.append(line)
             continue
-        m = re.match(r"^\*\*Subject:\*\*\s*(.*)$", line)
-        if m:
-            subject = re.sub(r"\s+", " ", m.group(1)).strip()
+        if line.startswith("**Subject:**"):
+            subject = " ".join(line[len("**Subject:**"):].split())
             continue
-        m = re.match(r"^\*\*From:\*\*\s*(.*)$", line)
-        if m:
-            from_ = re.sub(r"\s+", " ", m.group(1)).strip()
+        if line.startswith("**From:**"):
+            from_ = " ".join(line[len("**From:**"):].split())
             continue
-        m = re.match(r"^\*\*Date:\*\*\s*(.*)$", line)
-        if m:
-            date = re.sub(r"\s+", " ", m.group(1)).strip()
+        if line.startswith("**Date:**"):
+            date = " ".join(line[len("**Date:**"):].split())
             continue
-        m = re.match(r"^\*\*UID:\*\*\s*(.*)$", line)
-        if m:
-            uid = re.sub(r"\s+", " ", m.group(1)).strip()
+        if line.startswith("**UID:**"):
+            uid = " ".join(line[len("**UID:**"):].split())
             continue
     if not any((subject, from_, date, uid, body_lines)):
         return ""
@@ -6570,18 +6579,21 @@ def _email_attachment_summary_from_tool_output(raw: str) -> str:
         if in_content:
             content_lines.append(line)
             continue
-        m = re.match(r"^Attachment downloaded to:\s*`?(.+?)`?\s*$", line)
-        if m:
-            path = m.group(1).strip()
-            continue
-        m = re.match(r"^Filename:\s*(.+?)\s*$", line)
-        if m:
-            filename = m.group(1).strip()
-            continue
-        m = re.match(r"^Size:\s*(.+?)\s*$", line)
-        if m:
-            size = m.group(1).strip()
-            continue
+        if line.startswith("Attachment downloaded to:"):
+            att_p = line[len("Attachment downloaded to:"):].strip().strip("`")
+            if att_p:
+                path = att_p
+                continue
+        if line.startswith("Filename:"):
+            fn_val = line[len("Filename:"):].strip()
+            if fn_val:
+                filename = fn_val
+                continue
+        if line.startswith("Size:"):
+            sz_val = line[len("Size:"):].strip()
+            if sz_val:
+                size = sz_val
+                continue
         if line.strip() == "Content:":
             in_content = True
             continue
@@ -6896,14 +6908,17 @@ def _email_accounts_summary_from_tool_output(raw: str, max_items: int = 8) -> st
         stripped = line.strip()
         if not stripped:
             continue
-        m = re.match(r"^-\s+\*\*(.*?)\*\*(.*)$", stripped)
-        if m:
-            if current:
-                rows.append(current)
-                if len(rows) >= max_items:
-                    break
-            current = re.sub(r"\s+", " ", (m.group(1) + m.group(2)).strip())
-            continue
+        m_pre = re.match(r"^-\s+\*\*", stripped)
+        if m_pre:
+            rest_b = stripped[m_pre.end():]
+            end_b = rest_b.find("**")
+            if end_b >= 0:
+                if current:
+                    rows.append(current)
+                    if len(rows) >= max_items:
+                        break
+                current = " ".join((rest_b[:end_b] + rest_b[end_b + 2:]).split())
+                continue
         if current and stripped.lower().startswith("email:"):
             email = stripped.split(":", 1)[1].strip()
             if email and email not in current:
@@ -8123,7 +8138,7 @@ Generate an image. Line 1 = description, line 2 = model name, line 3 = WxH (e.g.
     "manage_tokens": "- ```manage_tokens``` — Generate or revoke API access tokens for external integrations. Args (JSON): {\"action\": \"list|create|delete\", ...}",
     "manage_documents": "- ```manage_documents``` — List, read/open, delete, or tidy documents in the editor panel. Args (JSON): {\"action\": \"list|read|delete|tidy\", ...}. `list` returns rows like `[Title](#document-<id>) — lang, size, updated 5m ago` sorted MOST-RECENT FIRST; the user clicks the anchor to open. `read` (aliases: view/open/get) takes `document_id` and returns the content. When the user asks \"open/show/read my notes\" or \"what documents do I have\", use this — do NOT shell out, do NOT curl.",
     "manage_research": "- ```manage_research``` — List, read/open, or delete saved DEEP RESEARCH results from the Library. Args (JSON): {\"action\": \"list|read|delete\", \"id\": \"<id>\", \"search\": \"...\"}. `list` returns rows like `[query](#research-<id>) — N sources` MOST-RECENT FIRST; the user clicks to open. `read` (aliases: open/view/get) takes `id` and returns the report text + sources. Use when the user says \"open/read/find/delete my research\" or \"that report\". This IS how you read a finished report: when the user refers to a just-completed deep-research job (\"check it out\", \"read that report\", \"summarize the research\") WITHOUT giving an id, call `manage_research` with `action:list` to get the most-recent id, then `action:read` with that id, and answer from the returned text. Do NOT `web_fetch`/`app_api` the `/api/research/report/{id}` URL — that endpoint renders HTML for the browser, not clean text — and do NOT start a fresh `web_search`/`trigger_research` just to read an existing report. To START new research, use trigger_research instead.",
-    "manage_settings": "- ```manage_settings``` — View/change the REAL app settings (same ones the Settings panel writes) AND turn tools on/off. Change a setting: `{\"action\":\"set\",\"key\":\"...\",\"value\":\"...\"}` — keys accept friendly aliases, e.g. voice→tts_voice, \"search engine\"→search_provider, \"default model\"→default_model, \"teacher model\"→teacher_model, \"task/background model\"→task_model, \"image quality\"→image_quality, \"reminder channel\"→reminder_channel (browser|email|ntfy), \"agent timeout\"/\"max tool calls\"/\"token budget\". Read: `{\"action\":\"get\",\"key\":\"...\"}`; see all: `{\"action\":\"list\"}`; reset one: `{\"action\":\"reset\",\"key\":\"...\"}`. Use this when the user asks to change ANY preference instead of making them open Settings. Secrets/API keys are read-only (tell them to set those in the panel). Tool toggles: `{\"action\":\"disable_tool|enable_tool\",\"tool\":\"shell\"}` (aliases: shell/search/browser/documents/memory/skills/images/tasks/notes/calendar/email), list disabled: `{\"action\":\"list_tools\"}`.",
+    "manage_settings": "- ```manage_settings``` — View/change the REAL app settings (same ones the Settings panel writes) AND turn tools on/off. Change a setting: `{\"action\":\"set\",\"key\":\"...\",\"value\":\"...\"}` — keys accept friendly aliases, e.g. voice→tts_voice, \"search engine\"→search_provider, \"default model\"→default_model, \"teacher model\"→teacher_model, \"task/background model\"→task_model, \"image quality\"→image_quality, \"reminder channel\"→reminder_channel (browser|email|ntfy), \"agent timeout\"/\"max tool calls\"/\"token budget\". Read: `{\"action\":\"get\",\"key\":\"...\"}`; see all: `{\"action\":\"list\"}`; reset one: `{\"action\":\"reset\",\"key\":\"...\"}`. Use this when the user asks to change ANY preference instead of making them open Settings. Secrets/API keys are read-only (tell them to set those in the panel). Tool toggles: `{\"action\":\"disable_tool\",\"tool\":\"shell\"}` (aliases: shell/search/browser/documents/memory/skills/images/tasks/notes/calendar/email), list disabled: `{\"action\":\"list_tools\"}`. You cannot re-enable a disabled tool: that is done by the user in Settings > Agent Tools.",
     "manage_notes": """\
 ```manage_notes
 {"action": "add", "title": "<short todo>", "due_date": "<natural language or ISO datetime>"}
@@ -8538,7 +8553,7 @@ def _agent_route_tool_mode(
     return is_api_model, is_ollama_native, ollama_openai_compat
 
 
-def _configured_model_tool_surface(
+def _configured_model_tool_surface_raw(
     endpoint_url: str,
     model: str,
     owner: Optional[str] = None,
@@ -8626,6 +8641,19 @@ _ADMIN_KEYWORDS = [
     "document", "documents", "doc", "docs", "library", "tidy",
     "note", "notes", "todo", "todos", "reminder", "reminders",
 ]
+
+
+def _configured_model_tool_surface(
+    endpoint_url: str,
+    model: str,
+    owner: Optional[str] = None,
+    headers: Optional[Dict] = None,
+    endpoint_id: Optional[str] = None,
+) -> str:
+    """Tool surface as the harness sees it: Ajax Spec runs the compact runtime
+    (same dispatch, prompts, completions); only Spec hooks read the raw mode."""
+    value = _configured_model_tool_surface_raw(endpoint_url, model, owner, headers=headers, endpoint_id=endpoint_id)
+    return "compact" if value == "spec" else value
 
 def _detect_admin_intent(messages: List[Dict]) -> bool:
     """Check if the last user message suggests admin/management tool usage."""
@@ -8835,15 +8863,7 @@ _LOCAL_COMPUTER_REFERENCE_RE = re.compile(
     r"\b(?:on|from|in|using|with)\s+(?:this|my|the)\s+(?:computer|machine|pc|laptop|device|system)\b"
     r"|\b(?:this|my|the)\s+(?:computer|machine|pc|laptop|device|system)\b"
     r"|\b(?:local|host)\s+(?:computer|machine|files?|system)\b"
-    # Named remote machine, e.g. "run this on mx-llamacpp-ssh" / "check files
-    # on raidlab.local" / "from gpu-node-1". The lookahead requires the token
-    # to actually contain a hyphen/dot/digit (real host names here do) rather
-    # than matching ANY bare lowercase word after on/from -- the old version
-    # matched ordinary English like "the entity_id from step 2", misrouting an
-    # unrelated MCP request to the local-machine toolset and wiping out its real
-    # tool selection (confirmed root cause of a real incident: zero MCP tools
-    # sent for a Kanka prompt because it said "... from step 2").
-    r"|\b(?:on|from)\s+(?!this\b|my\b|the\b|a\b|an\b)(?=[a-z0-9_.-]*[-.\d])(?:[a-z][a-z0-9_.-]{1,31})\b",
+    rf"|{NAMED_COMPUTER_TASK}",
     re.IGNORECASE,
 )
 _LOCAL_NETWORK_REFERENCE_RE = re.compile(
@@ -11819,9 +11839,13 @@ def _recent_mentioned_email_reference(messages: List[Dict]) -> dict[str, str]:
             continue
         uid = ordered_refs[-1]
         ref: dict[str, str] = {"uid": uid, "folder": "INBOX"}
-        account_match = re.search(r"\bAccount:\s*(?:[^<\n]*<([^>\n]+)>|([^\n]+))", text)
-        if account_match:
-            account = (account_match.group(1) or account_match.group(2) or "").strip()
+        acc_m = re.search(r"\bAccount:", text)
+        if acc_m:
+            line_end = text.find("\n", acc_m.end())
+            acc_tail = (text[acc_m.end():line_end] if line_end >= 0 else text[acc_m.end():]).strip()
+            lt = acc_tail.find("<")
+            gt = acc_tail.find(">", lt + 1) if lt >= 0 else -1
+            account = acc_tail[lt + 1:gt].strip() if (lt >= 0 and gt > lt) else acc_tail
             if account:
                 ref["account"] = account
         return ref
@@ -12811,13 +12835,21 @@ def _recent_odysseus_note_title(messages: List[Dict], history_session: Any = Non
             if not skipped_latest_user:
                 skipped_latest_user = True
             else:
-                match = re.search(
-                    r"\bnote\s+(?:titled|called|named)\s+(.+?)(?:\s+with\b|[.!?]\s*$|$)",
-                    content,
-                    re.IGNORECASE,
-                )
-                if match:
-                    title = match.group(1).strip(" .\"'")
+                nm_pre = re.search(r"\bnote\s+(?:titled|called|named)\s+", content, re.IGNORECASE)
+                if nm_pre:
+                    tail_c = content[nm_pre.end():]
+                    with_idx = None
+                    for wm in re.finditer(r"\bwith\b", tail_c, re.IGNORECASE):
+                        if wm.start() > 0 and tail_c[wm.start() - 1].isspace():
+                            with_idx = wm.start()
+                            break
+                    if with_idx is not None:
+                        cand_title = tail_c[:with_idx]
+                    else:
+                        cand_title = tail_c.rstrip()
+                        if cand_title and cand_title[-1] in ".!?":
+                            cand_title = cand_title[:-1]
+                    title = cand_title.strip(" .\"'")
                     if title:
                         return title
         metadata = message.get("metadata") if isinstance(message, dict) else getattr(message, "metadata", None)
@@ -13153,7 +13185,7 @@ def _contextual_reply_body_from_recent_email_context(messages: List[Dict]) -> st
         if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
         text = str(message.get("content") or "")
-        if not re.search(r"#email-\d+|\bUID\s*:?\s*\d+\b", text, re.IGNORECASE):
+        if not re.search(r"#email-\d+|\bUID[ \t]*:[ \t]*\d+\b|\bUID[ \t]*\d+\b", text, re.IGNORECASE):
             continue
         subject = ""
         summary = ""
@@ -13657,6 +13689,20 @@ def _ody_qwen_terminal_tool_summary(tool_event: dict[str, Any], user_text: str =
     """Return a deterministic user-facing answer for tools we can render safely."""
     tool_name = _resolved_tool_event_name(tool_event)
     output = str(tool_event.get("output") or "")
+    if tool_name in {
+        "mcp__email__list_email_accounts", "mcp__email__list_emails",
+        "mcp__email__search_emails", "mcp__email__read_email",
+    } and output.lstrip().startswith("{"):
+        # The external email bridge wraps stdout in a JSON result. Render its
+        # successful read payload, never the wrapper or a failed result.
+        try:
+            email_result = json.loads(output)
+        except (TypeError, ValueError):
+            email_result = None
+        if isinstance(email_result, dict) and isinstance(email_result.get("stdout"), str):
+            if email_result.get("exit_code") not in (None, 0) or email_result.get("error"):
+                return ""
+            output = email_result["stdout"]
     command = str(tool_event.get("command") or "")
     action = ""
     try:
@@ -14372,28 +14418,36 @@ def _tui_bounded_host_read_command(command: str) -> Optional[tuple[str, str]]:
     if not text or any(token in text for token in ("|", ";", "`", "$(")):
         return None
 
-    find_match = re.fullmatch(
-        r"(?P<prefix>(?:(?:pwd|cd\s+[^&|;]+)\s*&&\s*)?)"
-        r"find\s+(?P<root>\S+)(?P<rest>.*)",
-        text,
-        re.IGNORECASE,
-    )
-    if find_match and not re.search(
+    # Split optional leading "pwd &&" or "cd <dir> &&" linearly before matching find/cat
+    prefix = ""
+    cmd_body = text
+    if "&&" in text:
+        head_p, _, tail_p = text.partition("&&")
+        head_s = head_p.strip()
+        if re.fullmatch(r"pwd|cd\s+[^&|;]+", head_s, re.IGNORECASE):
+            prefix = head_p + "&& "
+            cmd_body = tail_p.lstrip()
+
+    find_pre = re.match(r"^find\s+(\S+)", cmd_body, re.IGNORECASE)
+    if find_pre and not re.search(
         r"(?:^|\s)-(?:maxdepth|mindepth)\b", text, re.IGNORECASE
     ):
-        root = find_match.group("root")
-        rest = find_match.group("rest").strip()
+        root = find_pre.group(1)
+        rest = cmd_body[find_pre.end():].strip()
         bounded = (
-            f"{find_match.group('prefix')}find {root} -maxdepth 2"
+            f"{prefix}find {root} -maxdepth 2"
             f"{(' ' + rest) if rest else ''}"
         )
         return bounded, "find limited to -maxdepth 2"
 
-    cat_match = re.fullmatch(
-        r"(?P<prefix>(?:cd\s+[^&]+&&\s*)?)cat\s+(?P<path>.+)",
-        text,
-        re.IGNORECASE,
-    )
+    cat_pre = re.match(r"^cat\s+", cmd_body, re.IGNORECASE)
+    if cat_pre and cmd_body[cat_pre.end():].strip():
+        class _CatMatch:
+            def group(self, name):
+                return prefix if name == "prefix" else cmd_body[cat_pre.end():]
+        cat_match = _CatMatch()
+    else:
+        cat_match = None
     if cat_match:
         try:
             parts = shlex.split(cat_match.group("path"))
@@ -14522,6 +14576,7 @@ def _build_system_prompt(
     endpoint_url: Optional[str] = None,
     client_runtime_context: Optional[Dict[str, Any]] = None,
     preserve_conversation: bool = False,
+    delegated_credential: bool = False,
 ) -> List[Dict]:
     """Build agent system prompt, inject MCP/document context, merge consecutive system msgs."""
     global _cached_base_prompt, _cached_base_prompt_key
@@ -14693,8 +14748,9 @@ def _build_system_prompt(
         _doc_raw = active_document.current_content or ""
         _document_writing_style = ""
         try:
-            from src.settings import load_settings as _load_settings
-            _document_writing_style = (_load_settings().get("document_writing_style", "") or "").strip()
+            from src.document_writing_style import document_style_for_owner
+            if not delegated_credential:
+                _document_writing_style = document_style_for_owner(owner)[:8000]
         except Exception:
             _document_writing_style = ""
         _doc_title_l = (active_document.title or "").strip().lower()
@@ -14921,30 +14977,28 @@ def _build_system_prompt(
                 _c = " ".join(b.get("text", "") for b in _c if isinstance(b, dict))
             _last_user_text = str(_c).lower()
             break
-    if any(term in _last_user_text for term in ("writing style", "reply style")):
+    if _active_doc_is_email_doc or active_email:
         _inject_style = True
-    elif active_document and active_document.language == "email":
+    elif not active_document and any(term in _last_user_text for term in ("writing style", "reply style")):
         _inject_style = True
     elif relevant_tools and (_EMAIL_TOOL_HINTS & set(relevant_tools)):
         # Avoid adding email style for unrelated UI-only requests unless the
         # user's words are email-ish.
         _inject_style = any(tok in _last_user_text for tok in ("email", "mail", "reply", "send", "inbox"))
-    if _inject_style and not suppress_local_context:
+    if _inject_style and not suppress_local_context and not delegated_credential:
         try:
             from src.settings import load_settings as _load_settings
+            from src.document_writing_style import (
+                document_style_for_owner, email_style_for_owner,
+            )
             _settings = _load_settings()
             _style_account_id = ""
             if active_document is not None:
                 _style_account_id = str(getattr(active_document, "source_email_account_id", "") or "").strip()
             if not _style_account_id and active_email:
                 _style_account_id = str(active_email.get("account") or active_email.get("account_id") or "").strip()
-            _by_account = _settings.get("email_writing_styles_by_account") or {}
-            _style = ""
-            if _style_account_id and isinstance(_by_account, dict):
-                _style = str(_by_account.get(_style_account_id) or "").strip()
-            if not _style:
-                _style = (_settings.get("email_writing_style", "") or "").strip()
-            _general_style = (_settings.get("document_writing_style", "") or "").strip()
+            _style = email_style_for_owner(_settings, _style_account_id, owner)[:8000]
+            _general_style = document_style_for_owner(owner, settings=_settings)[:8000]
             if _style or _general_style:
                 # Hardcoded identity/style rules stay in the trusted system prompt.
                 agent_prompt += (
@@ -16181,6 +16235,9 @@ def _append_tool_results(
                     "source": f"tool result: {tool_name}",
                     "tool_gate_untrusted": should_arm_gate,
                 }
+                own_note = note_scope_own_result_marker(tool_name, result)
+                if own_note:
+                    result_message["metadata"][NOTE_SCOPE_OWN_RESULT_KEY] = own_note
             messages.append(result_message)
         if image_blocks:
             visual_evidence = untrusted_context_message(
@@ -16224,6 +16281,14 @@ def _append_tool_results(
             tool_output_text,
             arm_tool_gate=arm_tool_gate,
         )
+        # One message carries the whole round here, so it is the note's own
+        # answer only when every call in it was on the chat's note.
+        own_notes = {
+            note_scope_own_result_marker(record.get("tool_name"), record.get("result"))
+            for record in tool_result_records
+        }
+        if tool_result_records and len(own_notes) == 1 and None not in own_notes:
+            result_message["metadata"][NOTE_SCOPE_OWN_RESULT_KEY] = own_notes.pop()
         if image_blocks:
             result_message["content"] = [
                 {"type": "text", "text": result_message["content"]},
@@ -16579,17 +16644,48 @@ _LOCAL_MEDIA_EVIDENCE_TOOLS = frozenset({
 })
 
 
+_LOCAL_MEDIA_TOKEN_RE = re.compile(r"[^\s,，、;；]+")
+_LOCAL_MEDIA_PREFIX_RE = re.compile(r"(?:/workspace/|\.\.?/)")
+_LOCAL_MEDIA_SUFFIX_RE = re.compile(
+    r"\.(?:" + "|".join(re.escape(s.lstrip(".")) for s in sorted(_LOCAL_MEDIA_SUFFIXES)) + r")",
+    re.IGNORECASE,
+)
+
+
 def _explicit_local_media_files(text: str) -> list[str]:
-    """Return concrete local image/video paths named in the current request."""
-    suffixes = "|".join(
-        re.escape(suffix.lstrip(".")) for suffix in sorted(_LOCAL_MEDIA_SUFFIXES)
-    )
-    pattern = rf"(?P<path>(?:/workspace/|\.\.?/)[^\s,，、;；]+?\.(?:{suffixes}))"
+    """Return concrete local image/video paths named in the current request.
+
+    Scans each non-delimiter token linearly using pre-located suffix endpoints
+    so repeated path prefixes without a matching suffix cannot trigger
+    quadratic regex backtracking.
+    """
+    raw = str(text or "")
+    if not raw:
+        return []
     paths: list[str] = []
-    for match in re.finditer(pattern, str(text or ""), re.IGNORECASE):
-        path = match.group("path")
-        if path not in paths:
-            paths.append(path)
+    seen: set[str] = set()
+    for token_match in _LOCAL_MEDIA_TOKEN_RE.finditer(raw):
+        token = token_match.group(0)
+        suffix_matches = list(_LOCAL_MEDIA_SUFFIX_RE.finditer(token))
+        if not suffix_matches:
+            continue
+        end_idx = 0
+        pos = 0
+        while pos < len(token):
+            prefix_match = _LOCAL_MEDIA_PREFIX_RE.search(token, pos)
+            if prefix_match is None:
+                break
+            min_end_start = prefix_match.end() + 1
+            while end_idx < len(suffix_matches) and suffix_matches[end_idx].start() < min_end_start:
+                end_idx += 1
+            if end_idx >= len(suffix_matches):
+                break
+            match_end = suffix_matches[end_idx].end()
+            path = token[prefix_match.start():match_end]
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+            pos = match_end
     return paths
 
 
@@ -16684,10 +16780,10 @@ def _direct_source_media_extraction_requested(
     # needs the normal media mutation surface (typically ffmpeg via Bash),
     # while plain frame extraction remains on the provenance-safe exporter.
     if re.search(
-        r"\b(?:\d+(?:\.\d+)?x\s*(?:speed|faster|slower)|speed\s*up|slow\s*down|"
+        r"\b(?:\d+(?:\.\d+)?x[ \t]*(?:speed|faster|slower)|speed[ \t]*up|slow[ \t]*down|"
         r"accelerat(?:e|ed|ion)|decelerat(?:e|ed|ion)|reverse|time[- ]?lapse|"
-        r"transcod(?:e|ed|ing)|re[- ]?encod(?:e|ed|ing)|apply\s+(?:a\s+)?filter)\b|"
-        r"(?:\d+(?:\.\d+)?\s*倍速|倍速|加速|减速|慢放|快放|倒放|变速|滤镜)",
+        r"transcod(?:e|ed|ing)|re[- ]?encod(?:e|ed|ing)|apply[ \t]+(?:a[ \t]+)?filter)\b|"
+        r"(?:倍速|加速|减速|慢放|快放|倒放|变速|滤镜)",
         value,
         re.IGNORECASE,
     ):
@@ -17062,6 +17158,20 @@ def _detect_runaway_call(call_freq, threshold=15):
     """
     sig = next((s for s, n in call_freq.items() if n >= threshold), None)
     return sig.split(":", 1)[0] if sig else None
+
+def _tool_approval_gate_bypassed(
+    exact_approval: Optional[ExactToolApproval] = None,
+) -> bool:
+    """Return whether the post-external-context tool approval gate is bypassed.
+
+    ``tool_approval_mode=off`` (admin setting, Settings → Agent Tools) bypasses
+    the gate on every run, the same effect as ``ODYSSEUS_TOOL_APPROVAL_GATE=0``.
+    A chat-session grant bypasses it only within the scope of its own task.
+    """
+    return (
+        get_setting("tool_approval_mode", "ask") == "off"
+        or bool(exact_approval and exact_approval.allow_remaining_actions)
+    )
 
 
 def _tool_result_signature(tool_result_records: list[dict]) -> str:
@@ -18610,11 +18720,7 @@ def _browser_search_navigation_to_web_search(block: ToolBlock, user_text: str) -
         query = _web_search_query_from_user_text(user_text)
     if not query:
         return block
-    logger.info(
-        "[agent-intent] converted browser search navigation host=%s to web_search query=%r",
-        host,
-        query[:160],
-    )
+    logger.info("[agent-intent] converted browser search navigation to web_search")
     return ToolBlock("web_search", json.dumps({"query": query}, ensure_ascii=False))
 
 
@@ -19177,11 +19283,22 @@ def _looks_like_web_preamble_only_response(text: str) -> bool:
         return False
     if _substantive_web_model_answer(visible):
         return False
-    parts = [
-        part.strip(" -")
-        for part in re.split(r"\n{2,}|(?<=[.!?])\s+(?=(?:Let me|I['’]?ll|I will|I need|I should|Going to|Let's)\b)", visible)
-        if part.strip(" -")
-    ]
+    parts: list[str] = []
+    for block in re.split(r"\n{2,}", visible):
+        start = 0
+        for m in re.finditer(r"(?:Let me|I['’]?ll|I will|I need|I should|Going to|Let's)\b", block):
+            pos = m.start()
+            ws = pos
+            while ws > start and block[ws - 1].isspace():
+                ws -= 1
+            if ws < pos and ws > start and block[ws - 1] in ".!?":
+                seg = block[start:ws].strip(" -")
+                if seg:
+                    parts.append(seg)
+                start = pos
+        tail = block[start:].strip(" -")
+        if tail:
+            parts.append(tail)
     if not parts:
         return False
     return all(_is_tool_preamble(part) or _looks_like_web_retry_preamble(part) for part in parts)
@@ -20825,12 +20942,12 @@ def _browser_render_recovery_blocks(
             if isinstance(payload, Mapping):
                 candidate = str(payload.get("path") or "").strip()
         elif tool == "apply_patch":
-            match = re.search(
-                r"^\*\*\* (?:Add|Update) File:\s*(?P<path>[^\n]+)$",
-                command,
-                re.MULTILINE,
-            )
-            candidate = match.group("path").strip() if match else ""
+            candidate = ""
+            for _pl in (command or "").splitlines():
+                _pm = re.match(r"^\*\*\* (?:Add|Update) File:", _pl)
+                if _pm:
+                    candidate = _pl[_pm.end():].strip()
+                    break
         if Path(candidate).suffix.lower() in {".html", ".htm", ".xhtml"}:
             html_source = candidate
             break
@@ -20897,12 +21014,12 @@ def _svg_render_recovery_blocks(
             if isinstance(payload, Mapping):
                 candidate = str(payload.get("path") or "").strip()
         elif tool == "apply_patch":
-            match = re.search(
-                r"^\*\*\* (?:Add|Update) File:\s*(?P<path>[^\n]+)$",
-                command,
-                re.MULTILINE,
-            )
-            candidate = match.group("path").strip() if match else ""
+            candidate = ""
+            for _pl in (command or "").splitlines():
+                _pm = re.match(r"^\*\*\* (?:Add|Update) File:", _pl)
+                if _pm:
+                    candidate = _pl[_pm.end():].strip()
+                    break
         if Path(candidate).suffix.lower() == ".svg":
             svg_source = candidate
             break
@@ -20981,12 +21098,12 @@ def _artifact_generator_execution_block(
             if isinstance(payload, Mapping):
                 candidate = str(payload.get("path") or "").strip()
         elif tool_name == "apply_patch":
-            match = re.search(
-                r"^\*\*\* (?:Add|Update) File:\s*(?P<path>[^\n]+)$",
-                command,
-                re.MULTILINE,
-            )
-            candidate = match.group("path").strip() if match else ""
+            candidate = ""
+            for _pl in (command or "").splitlines():
+                _pm = re.match(r"^\*\*\* (?:Add|Update) File:", _pl)
+                if _pm:
+                    candidate = _pl[_pm.end():].strip()
+                    break
         return candidate if (
             candidate.startswith("/workspace/")
             and candidate.casefold().endswith(".py")
@@ -21115,7 +21232,177 @@ def _blocks_before_inference(turn_contract) -> bool:
     )
 
 
+def _spec_unavailable_reply(unavailable) -> str:
+    blocked = set(unavailable or ())
+    if blocked & (set(WEB_TOOL_NAMES) | {"private_browser", "youtube_tool"}):
+        return ("Web or browser access is unavailable for this chat. Enable Web search "
+                "in the chat controls, if available, and ask me to check again. "
+                "I have not opened the page or verified its contents.")
+    return ("The tool needed for this request is unavailable in this chat. "
+            "Enable the required capability, if available, and try again. "
+            "I have not performed the requested lookup or action.")
+
+
 from src.agent_runtime.authority import MISSING_AUTHORITY, active_request_authority, with_request_authority
+
+
+
+def _apply_spec_decision_to_contract(turn_contract, picks, decided, disabled_tools, tool_policy):
+    from src.turn_contract import _ACTIVE_CONTRACT as _spec_active_contract
+    disabled = set(disabled_tools or ())
+    from src.spec_router import latest_decision
+    _spec_decision = latest_decision() or {}
+    _spec_choice = _spec_decision.get("choice")
+    _spec_direct = (os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() == "strict"
+                                           and decided and _spec_choice == "answer_directly")
+    try:
+        _mgr = get_mcp_manager()
+        mcp_schemas = _mgr.get_all_openai_schemas(_load_mcp_disabled_map()) if _mgr else []
+    except Exception:
+        mcp_schemas = []
+    mcp_names = {(sc.get("function") or {}).get("name") for sc in mcp_schemas}
+    if _spec_choice == "ask_user":
+        # ask_user = a tool is needed but a detail may be missing: offer Spec's top tool too, so the model
+        # can act when the detail is there or ask when it is not.
+        _top = _spec_decision.get("top") or []
+        if _top:
+            picks = set(picks) | {_top[0][0]}
+    picks = {(f"mcp__email__{n}" if f"mcp__email__{n}" in mcp_names else n) for n in picks}
+    strict = os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() == "strict"
+    base_offered = set(turn_contract.offered)
+    # The router sees the full catalog, while this request's policy may
+    # deny a tool (for example, a browser turn with Web access switched
+    # off). Preserve that conflict as an unavailable contract. Keeping the
+    # old empty menu instead lets the model invent a tool result in prose.
+    _top = _spec_decision.get("top") or []
+    _primary = str(_top[0][0]) if _spec_choice and str(_spec_choice).startswith("t") and _top else ""
+    if _primary and f"mcp__email__{_primary}" in mcp_names:
+        _primary = f"mcp__email__{_primary}"
+    # A policy denial is surfaced even if the router chose outside the
+    # base inventory; it never grants access to that tool.
+    def _denied(name):
+        return (name in disabled
+                or (tool_policy is not None and (
+                    tool_policy.blocks(name)
+                    or (tool_policy.disable_mcp and name.startswith("mcp__")))))
+    _unavailable_pick = ""
+    if _primary in picks and _denied(_primary):
+        _unavailable_pick = _primary
+    elif picks and all(_denied(name) for name in picks):
+        _unavailable_pick = sorted(picks)[0]
+    if _unavailable_pick:
+        blocked = replace(
+            turn_contract, required=frozenset(), offered=frozenset(),
+            unavailable=frozenset({_unavailable_pick}), schema_json=(),
+            required_read_operation=None, routing_experiment="spec-policy-denied",
+        )
+        _spec_active_contract.set(blocked)
+        logger.info("[spec-harness] router pick %s unavailable under request policy", _unavailable_pick)
+        return blocked
+    want = set(picks) - disabled
+    # Always-on basics only when the base turn offers them, so the Spec
+    # arm never offers a tool the base arm would not.
+    if not _spec_direct:
+        want |= {"ask_user", "update_plan"} & base_offered
+    if not (strict and decided):
+        want |= base_offered
+    want &= base_offered
+    if not want:
+        logger.info("[spec-harness] router picks %s outside base offered %s; base contract kept",
+                    sorted(picks), sorted(base_offered))
+        return turn_contract
+    offer = want & base_offered & set(turn_contract.executable)
+    # A router may narrow the menu only when every existing obligation
+    # remains satisfiable. It cannot redefine the user's requested work.
+    required_read = getattr(turn_contract, "required_read_operation", None)
+    if (not set(turn_contract.required) <= offer or turn_contract.unavailable
+            or (required_read is not None and required_read.tool not in offer)):
+        return turn_contract
+    by_name = {}
+    for sc in list(FUNCTION_TOOL_SCHEMAS) + list(mcp_schemas):
+        nm = (sc.get("function") or {}).get("name")
+        if nm in offer and nm not in by_name:
+            by_name[nm] = sc
+    for sc in turn_contract.schemas():
+        nm = (sc.get("function") or {}).get("name")
+        if nm in offer:
+            by_name[nm] = sc
+    if not by_name and not _spec_direct:
+        logger.info("[spec-harness] router picks %s not executable this turn; contract kept", sorted(picks))
+        return turn_contract
+    # Required tools and the required read carry over unchanged: harness
+    # completion logic keys on them (e.g. a calendar list is a read, not an
+    # effect that may end with "Done."). If one lost its schema, contract
+    # validation fails and the original contract is retained below.
+    new = replace(
+        turn_contract, offered=frozenset(by_name),
+        schema_json=tuple(json.dumps(by_name[n], ensure_ascii=False, sort_keys=True) for n in sorted(by_name)),
+        routing_experiment="spec-router")
+    _spec_active_contract.set(new)
+    logger.info("[spec-harness] contract replaced by router: offered=%s (was %s, decided=%s)",
+                sorted(by_name), sorted(turn_contract.offered), decided)
+    return new
+
+
+def _spec_router_contract(turn_contract, messages, disabled_tools, endpoint_url, model, owner, headers,
+                          tool_policy=None):
+    """Ajax Spec: return a copy of the turn contract whose offered tools are the
+    router's picks (plus ask_user/update_plan), or the contract unchanged.
+
+    Runs before any runtime dispatch so the compact preview runtime and the
+    main loop both serve the router's set; only the offered tools change.
+    """
+    # Contexts can be inherited by a child task; a turn must never inherit a
+    # previous turn's decision when routing is disabled or unavailable.
+    from src import spec_router as _router_context
+    if hasattr(_router_context, "clear_decision"):
+        _router_context.clear_decision()
+    if (turn_contract is None
+            or getattr(turn_contract, "routing_experiment", "") in {"spec-router", "spec-policy-denied"}
+            or (tool_policy is not None and tool_policy.block_all_tool_calls)):
+        return turn_contract
+    if os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() not in {"strict", "additive"}:
+        return turn_contract
+    try:
+        if _configured_model_tool_surface_raw(endpoint_url, model, owner, headers=headers) != "spec":
+            return turn_contract
+    except Exception:
+        return turn_contract
+    try:
+        from src.spec_router import spec_route_tools as _spec_route_tools_early
+        picks, decided = _spec_route_tools_early(
+            _extract_last_user_message(messages), FUNCTION_TOOL_SCHEMAS, set(), messages, return_decision=True)
+        return _apply_spec_decision_to_contract(turn_contract, picks, decided, disabled_tools, tool_policy)
+    except Exception as exc:
+        logger.warning("[spec-harness] router failed; retaining original contract: %s", exc)
+        return turn_contract
+
+
+async def _spec_router_contract_async(turn_contract, messages, disabled_tools, endpoint_url, model, owner, headers,
+                                      tool_policy=None):
+    """Asynchronous non-blocking turn contract routing."""
+    from src import spec_router as _router_context
+    if hasattr(_router_context, "clear_decision"):
+        _router_context.clear_decision()
+    if (turn_contract is None
+            or getattr(turn_contract, "routing_experiment", "") in {"spec-router", "spec-policy-denied"}
+            or (tool_policy is not None and tool_policy.block_all_tool_calls)):
+        return turn_contract
+    if os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() not in {"strict", "additive"}:
+        return turn_contract
+    try:
+        if _configured_model_tool_surface_raw(endpoint_url, model, owner, headers=headers) != "spec":
+            return turn_contract
+    except Exception:
+        return turn_contract
+    try:
+        from src.spec_router import spec_route_tools_async as _spec_route_tools_early_async
+        picks, decided = await _spec_route_tools_early_async(
+            _extract_last_user_message(messages), FUNCTION_TOOL_SCHEMAS, set(), messages, return_decision=True)
+        return _apply_spec_decision_to_contract(turn_contract, picks, decided, disabled_tools, tool_policy)
+    except Exception as exc:
+        logger.warning("[spec-harness] router failed; retaining original contract: %s", exc)
+        return turn_contract
 
 
 @with_request_authority
@@ -21195,6 +21482,41 @@ async def stream_agent_loop(
     _caller_hard_denials = frozenset(disabled_tools | (
         set(tool_policy.all_disabled_names()) if tool_policy else set()
     ))
+
+    # Ajax Spec driver: the Spec router picks every step (src/spec_driver.py).
+    if (os.getenv("ODYSSEUS_SPEC_MODE", "").strip().lower() == "driver"
+            and not (tool_policy and tool_policy.block_all_tool_calls)
+            and _configured_model_tool_surface_raw(endpoint_url, model, owner, headers=headers) == "spec"):
+        yield 'data: ' + json.dumps({"delta": "Spec driver mode is unavailable because its authority and completion checks are not supported. No action was performed."}) + '\n\n'
+        yield 'data: [DONE]\n\n'
+        return
+
+    turn_contract = await _spec_router_contract_async(
+        turn_contract, messages, disabled_tools, endpoint_url, model, owner, headers,
+        tool_policy=tool_policy)
+    if (turn_contract is not None
+            and getattr(turn_contract, "routing_experiment", "") == "spec-policy-denied"):
+        # A selected but disallowed tool is a policy outcome, not an invitation
+        # to generate an ungrounded answer with an empty tool menu.
+        reply = _spec_unavailable_reply(turn_contract.unavailable)
+        yield 'data: ' + json.dumps({"type": "turn_contract", **turn_contract.audit()}) + '\n\n'
+        yield 'data: ' + json.dumps({"delta": reply}) + '\n\n'
+        yield 'data: [DONE]\n\n'
+        return
+
+    try:
+        _spec_turn = _configured_model_tool_surface_raw(endpoint_url, model, owner, headers=headers) == "spec"
+    except Exception:
+        _spec_turn = False
+    # Without a turn contract (scheduled, skill and monitor runs) no Spec
+    # routing applies; the turn runs on the compact surface as usual.
+    if _spec_turn and _blocks_before_inference(turn_contract):
+        unavailable = ", ".join(sorted(turn_contract.unavailable))
+        yield 'data: ' + json.dumps({"type": "turn_contract", **turn_contract.audit()}) + '\n\n'
+        yield 'data: ' + json.dumps({"delta": "I can’t perform this request with the currently permitted tools "
+                                   f"(unavailable: {unavailable}). I haven’t substituted another tool."}) + '\n\n'
+        yield 'data: [DONE]\n\n'
+        return
 
     if is_compact_preview_contract(turn_contract):
         from src.clean_agent_preview import stream_preview
@@ -21302,9 +21624,17 @@ async def stream_agent_loop(
             )
             or messages_contain_external_untrusted_context(messages)
         ),
-        approval_gate_bypassed=bool(
-            exact_approval and exact_approval.allow_remaining_actions
+        # A taint carried over from an earlier turn or an approval keeps no
+        # source, so it counts; the skills index every run carries does not.
+        untrusted_beyond_note=(
+            bool(external_untrusted_context_seen)
+            or bool(
+                exact_approval
+                and exact_approval.pending.external_untrusted_context_seen
+            )
+            or messages_contain_untrusted_beyond_note(messages)
         ),
+        approval_gate_bypassed=_tool_approval_gate_bypassed(exact_approval),
         delegated_credential=bool(delegated_credential),
     )
     _has_tui_host_bridge = _tui_host_bridge_is_usable(client_runtime_context)
@@ -22091,19 +22421,14 @@ async def stream_agent_loop(
         yield "data: [DONE]\n\n"
         return
     logger.info(
-        "[agent-intent] latest=%r continuation=%s low_signal=%s domains=%s active_doc_relevant=%s retrieval_query=%r",
-        _last_user[:120],
+        "[agent-intent] continuation=%s low_signal=%s domains=%s active_doc_relevant=%s",
         bool(_intent.get("continuation")),
         _low_signal_turn,
         sorted(_intent.get("domains") or []),
         _active_document_relevant,
-        _retrieval_query[:200],
     )
     if _low_signal_turn and _existing_conversation:
-        logger.info(
-            "[agent] keeping contextual path for low-signal turn in existing conversation latest=%r",
-            _last_user[:80],
-        )
+        logger.info("[agent] keeping contextual path for low-signal turn in existing conversation")
     _mcp_disabled_map = _load_mcp_disabled_map() if mcp_mgr else {}
     if mcp_mgr and session_mcp_disabled_server_ids:
         # Per-chat Connectors toggle: fully hide a server's tools for THIS chat
@@ -22121,7 +22446,7 @@ async def stream_agent_loop(
     if turn_contract is not None and turn_contract.selection_mode == "full_compact_experiment":
         _direct_low_signal = False
     if _direct_low_signal:
-        logger.info("[agent] direct low-signal reply path for latest=%r", _last_user[:80])
+        logger.info("[agent] direct low-signal reply path")
         if _standalone_link_fragment_turn:
             direct_response = "Which links do you mean? Tell me the topic or website list."
             yield f"data: {json.dumps({'delta': direct_response})}\n\n"
@@ -24082,11 +24407,14 @@ async def stream_agent_loop(
                 budget_is_explicit,
                 hard_max=hard_max,
             )
-            if candidate_context <= 8192:
+            if 0 < candidate_context <= 8192:
                 # Small local servers often tokenize chat wrappers and tool
                 # results much more generously than our rough estimator. Keep
                 # substantial headroom for those wrappers and generation so a
                 # follow-up tool round cannot exceed the server's n_ctx.
+                # 0 means the window is unknown, which already gets the
+                # conservative default budget; clamping it as well cut every
+                # request to 1200 tokens and dropped open documents (#6678).
                 effective_budget = min(
                     effective_budget,
                     max(1200, int(candidate_context * 0.40)),
@@ -24121,10 +24449,7 @@ async def stream_agent_loop(
                 )
             }
             if _last_user.strip() and _last_user.strip() not in _trimmed_direct_user_texts:
-                logger.warning(
-                    "[agent-context] final trimmed request lost direct user turn; restoring it before provider call: %r",
-                    _last_user[:160],
-                )
+                logger.warning("[agent-context] restoring missing direct user turn before provider call")
                 _trimmed_visual_evidence = [
                     message
                     for message in trimmed_messages
@@ -24201,10 +24526,7 @@ async def stream_agent_loop(
             )
         }
         if _last_user.strip() and _last_user.strip() not in _source_direct_user_texts:
-            logger.warning(
-                "[agent-context] source missing direct user turn; reattaching before compaction: %r",
-                _last_user[:160],
-            )
+            logger.warning("[agent-context] reattaching missing direct user turn before compaction")
             compacted_source.append({
                 "role": "user",
                 "content": _last_user,
@@ -24247,6 +24569,15 @@ async def stream_agent_loop(
             headers=candidate_headers,
             endpoint_id=(route_descriptor or {}).get("endpoint_id"),
         )
+        # "spec" = compact tools plus a small-model router; the harness-facing
+        # surface already reads "compact", so detect spec from the raw mode.
+        try:
+            _spec_surface = getattr(turn_contract, "routing_experiment", "") == "spec-router" and _configured_model_tool_surface_raw(
+                candidate_url, candidate_model, owner, headers=candidate_headers,
+                endpoint_id=(route_descriptor or {}).get("endpoint_id")) == "spec"
+        except Exception:
+            _spec_surface = False
+        _spec_offered = None
         textual_tools = (
             force_textual_tool_transport
             or force_textual_tools
@@ -24280,6 +24611,57 @@ async def stream_agent_loop(
                 _last_user,
                 _intent_domains,
             )
+            if _spec_surface:
+                from src.spec_router import spec_route_tools as _spec_route_tools
+
+                if turn_contract is not None and getattr(turn_contract, "routing_experiment", "") == "spec-router":
+                    _spec_added, _spec_decided = set(turn_contract.offered) - {"ask_user", "update_plan"}, True
+                else:
+                    _spec_added, _spec_decided = _spec_route_tools(
+                        _last_user,
+                        FUNCTION_TOOL_SCHEMAS,
+                        disabled_tools,
+                        compacted_source,
+                        return_decision=True,
+                    )
+                _spec_added = _spec_added - set(disabled_tools)
+                # The router catalog uses the legacy native email names; the
+                # live tools are the MCP ones, and the legacy alias schemas are
+                # dropped when the MCP server is connected. Map picks over.
+                try:
+                    from src.tool_utils import get_mcp_manager as _spec_mcp_mgr
+                    _mgr = _spec_mcp_mgr()
+                    _mcp_names = {
+                        (schema.get("function") or {}).get("name")
+                        for schema in (_mgr.get_all_openai_schemas(_load_mcp_disabled_map()) if _mgr else [])
+                    }
+                except Exception:
+                    _mcp_names = set()
+                _spec_added = {
+                    (f"mcp__email__{name}" if f"mcp__email__{name}" in _mcp_names else name)
+                    for name in _spec_added
+                }
+                _spec_mode = os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower()
+                _compact_before = set(route_tools)
+                if _spec_mode == "strict" and _spec_decided:
+                    # The router decides which tools are injected: its pick(s),
+                    # tools already used in this chat, and the always-on basics.
+                    _spec_strict = (_spec_added | {"ask_user", "update_plan"}) & set(turn_contract.offered) - set(disabled_tools)
+                    if _spec_strict:
+                        route_tools = _spec_strict
+                        _spec_offered = frozenset(route_tools)
+                    else:
+                        logger.info("[spec-harness] strict set empty after disabled-tool filter; keeping compact set")
+                        route_tools = set(route_tools) | _spec_added
+                else:
+                    route_tools = set(route_tools) | _spec_added
+                logger.info("[spec-debug] disabled_tools (%d): %s | policy block_all=%s disable_mcp=%s",
+                            len(set(disabled_tools)), sorted(set(disabled_tools))[:80],
+                            getattr(tool_policy, "block_all_tool_calls", None), getattr(tool_policy, "disable_mcp", None))
+                logger.info(
+                    "[spec-harness] mode=%s decided=%s compact=%s final=%s",
+                    _spec_mode, _spec_decided, sorted(_compact_before), sorted(route_tools),
+                )
             # The compact router only receives user text, while native task
             # inputs may be declared out-of-band by the runner. Reapply that
             # concrete input contract after compaction so an implicit video
@@ -24320,7 +24702,7 @@ async def stream_agent_loop(
                         _irrelevant_local_media_web_tools.add("private_browser")
                     route_tools.difference_update(_irrelevant_local_media_web_tools)
         if turn_contract is not None and tool_surface != "full":
-            route_tools = set(turn_contract.offered)
+            route_tools = set(_spec_offered) if _spec_offered else set(turn_contract.offered)
         if prompt_compact:
             route_tools.update(
                 _blocked_network_recovery_tools(tool_events)
@@ -24420,10 +24802,11 @@ async def stream_agent_loop(
                 disabled_tools,
                 needs_admin=_needs_admin,
                 relevant_tools=prompt_route_tools,
-                preserve_conversation=turn_contract is not None,
+                preserve_conversation=(turn_contract is not None) or _spec_surface,
                 mcp_disabled_map=_mcp_disabled_map,
                 compact=prompt_compact,
                 owner=owner,
+                delegated_credential=delegated_credential,
                 suppress_local_context=guide_only,
                 suppress_skills=(
                     _session_skills_disabled
@@ -24459,10 +24842,7 @@ async def stream_agent_loop(
             )
         }
         if _last_user.strip() and _last_user.strip() not in _direct_user_texts:
-            logger.warning(
-                "[agent-context] reattaching missing direct user turn before provider request: %r",
-                _last_user[:160],
-            )
+            logger.warning("[agent-context] reattaching missing direct user turn before provider request")
             route_messages.append({"role": "user", "content": _last_user})
         if textual_tools and normalized_external_tool_schemas:
             contract_lines = [
@@ -24632,6 +25012,13 @@ async def stream_agent_loop(
             _prepend_agent_directive(route_messages, build_active_plan_note(approved_plan))
         if guide_only:
             _prepend_agent_directive(route_messages, GUIDE_ONLY_DIRECTIVE)
+        if _spec_offered and os.getenv("ODYSSEUS_SPEC_TRIM_PROMPT", "1") != "0":
+            from src.spec_router import trim_system_prompt as _spec_trim
+
+            route_messages = _spec_trim(route_messages, _spec_offered)
+            from src.spec_router import drop_skills_index as _spec_drop_skills
+
+            route_messages = _spec_drop_skills(route_messages, _spec_offered)
         return {
             "messages": route_messages,
             "mcp_schemas": route_mcp_schemas,
@@ -24640,6 +25027,8 @@ async def stream_agent_loop(
             "is_ollama_native": is_native_ollama,
             "ollama_openai_compat": is_ollama_compat,
             "tool_surface": tool_surface,
+            "spec_offered": _spec_offered,
+            "spec_surface": _spec_surface,
             "ody_qwen_finetune_model": is_ody,
             "qwen38_tool_router": _is_qwen38_tool_router(candidate_model) and not _full_inventory_mode,
             "ody_doc_finetune_mode": doc_mode,
@@ -24842,6 +25231,10 @@ async def stream_agent_loop(
     total_tool_calls = 0  # for budget enforcement
     _ody_notes_tool_completed = False
     _qwen_terminal_summary_completed = False
+    # A notes read (list, search, view) this turn whose result the model has
+    # not presented yet. A later notes mutation then cannot end the turn with
+    # its own one-line summary: "Item marked done" is not the list.
+    _notes_read_this_turn = False
     _tui_test_request = bool(
         _tui_local_execution_turn
         and re.search(
@@ -25233,6 +25626,15 @@ async def stream_agent_loop(
                 if (schema.get("function", {}).get("name") or schema.get("name"))
                 not in disabled_tools
             ]
+            _spec_names = route_state.get("spec_offered")
+            if _spec_names:
+                # Ajax Spec: the router, not the turn contract, decides which
+                # tools are injected for this turn.
+                contract_schemas = [
+                    schema for schema in contract_schemas
+                    if (schema.get("function", {}).get("name") or schema.get("name"))
+                    in _spec_names
+                ]
             return _filter_route_tool_schemas(_apply_tool_surface_to_schemas(contract_schemas, tool_surface))
         if route_state["is_api_model"]:
             if tool_surface == "full":
@@ -25294,15 +25696,18 @@ async def stream_agent_loop(
                     and schema.get("name") not in disabled_tools
                 ]
             if _pure_web_turn and tool_surface != "full":
-                allowed = _web_only_route_tools(_last_user, disabled_tools)
-                schemas = [
-                    schema for schema in schemas
-                    if (
-                        schema.get("function", {}).get("name")
-                        or schema.get("name")
-                    ) in allowed
-                    or schema.get("function", {}).get("name") in external_names
-                ]
+                strict_spec = (route_state.get("spec_surface") and
+                               os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() == "strict")
+                if not strict_spec:
+                    allowed = _web_only_route_tools(_last_user, disabled_tools)
+                    schemas = [
+                        schema for schema in schemas
+                        if (
+                            schema.get("function", {}).get("name")
+                            or schema.get("name")
+                        ) in allowed
+                        or schema.get("function", {}).get("name") in external_names
+                    ]
             schemas = _drop_legacy_email_alias_schemas_when_mcp_available(schemas)
             schemas = _apply_tool_surface_to_schemas(schemas, tool_surface)
             if (
@@ -25761,11 +26166,15 @@ async def stream_agent_loop(
                 + "\n\n"
             )
 
+        # Links to what the approved action produced. They outlive the fixed
+        # "Done." answer below, which otherwise drops them with the draft.
+        _approved_links = ""
         approved_research_id = approved_result.get("research_session_id")
         if approved_research_id:
             approved_anchor = (
                 f"\n\n[Open in Deep Research](#research-{approved_research_id})\n"
             )
+            _approved_links += approved_anchor
             full_response += approved_anchor
             yield "data: " + json.dumps({"delta": approved_anchor}) + "\n\n"
         approved_note_id = approved_result.get("note_id")
@@ -25781,6 +26190,7 @@ async def stream_agent_loop(
             approved_anchor = (
                 f"\n\n[{approved_note_label}](#note-{approved_note_id})\n"
             )
+            _approved_links += approved_anchor
             full_response += approved_anchor
             yield "data: " + json.dumps({"delta": approved_anchor}) + "\n\n"
 
@@ -25841,12 +26251,12 @@ async def stream_agent_loop(
             )
         )
         if _approved_effectful:
-            full_response = "Done."
+            full_response = ("Done." + _approved_links).rstrip()
             # The approval question was streamed on the original request and
             # is already rendered as its own approval card. On the approval
             # continuation replace that draft instead of appending
             # "Done." to it (which produced "Allow ...?Done.").
-            yield 'data: ' + json.dumps({"type": "final_response", "content": "Done."}) + "\n\n"
+            yield 'data: ' + json.dumps({"type": "final_response", "content": full_response}) + "\n\n"
             _approved_effectful_completed = True
             _approved_result_injected = True
         _approved_terminal_summary = ""
@@ -26164,6 +26574,8 @@ async def stream_agent_loop(
             "is_ollama_native": _is_ollama_native,
             "ollama_openai_compat": _ollama_openai_compat,
             "tool_surface": _route_state.get("tool_surface", ""),
+            "spec_offered": _route_state.get("spec_offered"),
+            "spec_surface": _route_state.get("spec_surface"),
             "ody_qwen_finetune_model": _ody_qwen_finetune_model,
             "qwen38_tool_router": _qwen38_tool_router,
             "ody_doc_finetune_mode": _ody_doc_finetune_mode,
@@ -26179,10 +26591,19 @@ async def stream_agent_loop(
             _active_route_state["request_messages"] = _initial_route_request_messages
         all_tool_schemas = _tool_schemas_for_route(_active_route_state)
         if turn_contract is not None:
-            _relevant_tools = set(turn_contract.offered)
+            _relevant_tools = (
+                set(_route_state.get("spec_offered"))
+                if _route_state.get("spec_offered")
+                else set(turn_contract.offered)
+            )
         agent_stream_timeout = int(get_setting("agent_stream_timeout_seconds", 300) or 300)
 
         _tool_names_sent = [t.get("function", {}).get("name") for t in (all_tool_schemas or []) if t.get("function")]
+        if round_num == 1:
+            try:
+                logger.info("[spec-debug] prompt composition (chars): %s", [(m.get("role"), len(str(m.get("content") or ""))) for m in messages])
+            except Exception:
+                pass
         logger.info(f"[agent-debug] round={round_num} model={model} _is_api_model={_is_api_model} tools_sent={len(_tool_names_sent)} tool_names={_tool_names_sent} relevant_tools={sorted(_relevant_tools)[:50] if _relevant_tools else 'ALL'}")
         _routing_intentional_exclusions = set(disabled_tools)
         if (
@@ -26951,7 +27372,7 @@ async def stream_agent_loop(
                                 logger.warning("Preemptive topic bulk email failed: %s", _topic_bulk_exc)
                                 _topic_bulk_desc = f"{_topic_bulk_block.tool_type}: ERROR"
                                 _topic_bulk_result = {
-                                    "error": str(_topic_bulk_exc),
+                                    "error": f"Tool execution failed ({type(_topic_bulk_exc).__name__})",
                                     "exit_code": 1,
                                     "output": "",
                                 }
@@ -27676,16 +28097,25 @@ async def stream_agent_loop(
                                 if _streamed_tool_markup or _streamed_tool_markup_starts(_delta_text):
                                     _streamed_tool_markup += _delta_text
                                     if not _streamed_tool_markup_complete(_streamed_tool_markup):
-                                        continue
-                                    _visible_markup_tail = strip_tool_blocks(
-                                        _streamed_tool_markup,
-                                        skip_fenced=True,
-                                    ).strip()
-                                    _streamed_tool_markup = ""
-                                    if not _visible_markup_tail:
-                                        continue
-                                    _delta_text = _visible_markup_tail
-                                    data["delta"] = _delta_text
+                                        if _streamed_tool_markup_starts(_streamed_tool_markup):
+                                            continue
+                                        # False alarm: a bare "<" (e.g. ``x < 2``) looked like
+                                        # a tag prefix, but the buffer can no longer become a
+                                        # tool tag. Release it as prose instead of holding the
+                                        # rest of the answer forever.
+                                        _delta_text = _streamed_tool_markup
+                                        _streamed_tool_markup = ""
+                                        data["delta"] = _delta_text
+                                    else:
+                                        _visible_markup_tail = strip_tool_blocks(
+                                            _streamed_tool_markup,
+                                            skip_fenced=True,
+                                        ).strip()
+                                        _streamed_tool_markup = ""
+                                        if not _visible_markup_tail:
+                                            continue
+                                        _delta_text = _visible_markup_tail
+                                        data["delta"] = _delta_text
                             full_response += _delta_text
                         if not _suppress_unavailable_web_delta:
                             _qwen_buffered_route = bool(
@@ -27772,7 +28202,11 @@ async def stream_agent_loop(
             ),
             active_document=active_document,
             last_user=_last_user,
-            offered_tool_names=(set(turn_contract.offered) if turn_contract is not None else set(_tool_names_sent)),
+            offered_tool_names=(
+                set(turn_contract.offered)
+                if turn_contract is not None and not _active_route_state.get("spec_offered")
+                else set(_tool_names_sent)
+            ),
             recover_unoffered_tool_names=_recover_unoffered_local_tools,
             passthrough_tool_names={
                 schema["function"]["name"]
@@ -28303,11 +28737,7 @@ async def stream_agent_loop(
             converted_calls = []
             native_tool_calls = []
             used_native = False
-            logger.info(
-                "[agent] normalized post-edit verification to %s: %s",
-                _post_edit_verifier_tool,
-                _post_edit_verification_command,
-            )
+            logger.info("[agent] normalized post-edit verification to %s", _post_edit_verifier_tool)
             _post_edit_verification_force_attempted = True
         if (
             _explicit_file_creation
@@ -28322,10 +28752,7 @@ async def stream_agent_loop(
             native_tool_calls = []
             used_native = False
             _file_creation_attempted = True
-            logger.info(
-                "[agent] normalized explicit file creation to write_file: %s",
-                _explicit_file_creation["path"],
-            )
+            logger.info("[agent] normalized explicit file creation to write_file")
         elif _file_creation_pending and _explicit_file_creation and not _file_creation_completed:
             tool_blocks = [ToolBlock(
                 "write_file",
@@ -28334,10 +28761,7 @@ async def stream_agent_loop(
             converted_calls = []
             native_tool_calls = []
             used_native = False
-            logger.info(
-                "[agent] normalized missing-file recovery to write_file: %s",
-                _explicit_file_creation["path"],
-            )
+            logger.info("[agent] normalized missing-file recovery to write_file")
         if _failed_read_recovery_path and not _failed_read_recovery_sent:
             tool_blocks = [ToolBlock(
                 "read_file",
@@ -28347,10 +28771,7 @@ async def stream_agent_loop(
             native_tool_calls = []
             used_native = False
             _failed_read_recovery_sent = True
-            logger.info(
-                "[agent] normalized stale missing read to requested file: %s",
-                _failed_read_recovery_path,
-            )
+            logger.info("[agent] normalized stale missing read to requested file")
         _qwen_explicit_tool = None
         _qwen_explicit_args = ""
         _explicit_open_panel_request = _parse_explicit_open_panel_request(_last_user)
@@ -28855,11 +29276,7 @@ async def stream_agent_loop(
             native_tool_calls = []
             used_native = False
             full_response = ""
-            logger.info(
-                "[agent-intent] normalized contextual calendar %s request uid=%s",
-                _calendar_action_request,
-                _event_uid,
-            )
+            logger.info("[agent-intent] normalized contextual calendar %s request", _calendar_action_request)
         elif (
             _qwen_explicit_tool
             and not _has_accepted_contract_tool_call(turn_contract, tool_blocks)
@@ -28954,10 +29371,7 @@ async def stream_agent_loop(
             native_tool_calls = []
             used_native = False
             full_response = ""
-            logger.info(
-                "[agent-intent] normalized contextual email reply request to open_email_reply uid=%s",
-                _reply_uid,
-            )
+            logger.info("[agent-intent] normalized contextual email reply request to open_email_reply")
         elif (
             not tool_blocks
             and not guide_only
@@ -29005,11 +29419,7 @@ async def stream_agent_loop(
                 native_tool_calls = []
                 used_native = False
                 full_response = ""
-                logger.info(
-                    "[agent-intent] inherited contextual email %s request uid=%s",
-                    _email_action_request,
-                    _action_uid,
-                )
+                logger.info("[agent-intent] inherited contextual email %s request", _email_action_request)
         elif (
             not tool_blocks
             and not guide_only
@@ -29057,11 +29467,7 @@ async def stream_agent_loop(
                 native_tool_calls = []
                 used_native = False
                 full_response = ""
-                logger.info(
-                    "[agent-intent] normalized contextual email %s request uid=%s",
-                    _email_action_request,
-                    _action_uid,
-                )
+                logger.info("[agent-intent] normalized contextual email %s request", _email_action_request)
         elif (
             not guide_only
             and (
@@ -29080,10 +29486,7 @@ async def stream_agent_loop(
             native_tool_calls = []
             used_native = False
             full_response = ""
-            logger.info(
-                "[agent-intent] normalized mentioned email follow-up to read_email uid=%s",
-                _mentioned_email_ref.get("uid"),
-            )
+            logger.info("[agent-intent] normalized mentioned email follow-up to read_email")
         elif (
             not tool_blocks
             and not guide_only
@@ -29102,9 +29505,8 @@ async def stream_agent_loop(
             used_native = False
             full_response = ""
             logger.info(
-                "[agent-intent] normalized named email follow-up to %s tool call(s) uid=%s",
+                "[agent-intent] normalized named email follow-up to %s tool call(s)",
                 len(tool_blocks),
-                _named_email_row.get("uid"),
             )
         elif (
             not tool_blocks
@@ -29120,10 +29522,7 @@ async def stream_agent_loop(
             converted_calls = []
             native_tool_calls = []
             used_native = False
-            logger.info(
-                "[agent-intent] normalized contextual email body follow-up to read_email uid=%s",
-                _recent_email_ref.get("uid"),
-            )
+            logger.info("[agent-intent] normalized contextual email body follow-up to read_email")
         elif (
             not tool_blocks
             and not guide_only
@@ -29256,10 +29655,7 @@ async def stream_agent_loop(
             # spending more rounds inventing increasingly specific APIs.
             _fallback_command = _tui_local_fallback_shell_command(_last_user)
             if _fallback_command:
-                logger.warning(
-                    "[agent-intent] converted unknown local tool to host_shell: %s",
-                    _fallback_command,
-                )
+                logger.warning("[agent-intent] converted unknown local tool to host_shell")
                 tool_blocks = [
                     ToolBlock(
                         "host_shell",
@@ -29281,10 +29677,7 @@ async def stream_agent_loop(
             # local-tool intent and recover through the bounded bridge path.
             _fallback_command = _tui_local_fallback_shell_command(_last_user)
             if _fallback_command:
-                logger.warning(
-                    "[agent-intent] recovered malformed local tool markup with host_shell: %s",
-                    _fallback_command,
-                )
+                logger.warning("[agent-intent] recovered malformed local tool markup with host_shell")
                 round_response = ""
                 tool_blocks = [
                     ToolBlock(
@@ -29309,10 +29702,7 @@ async def stream_agent_loop(
         ):
             _fallback_command = _tui_local_fallback_shell_command(_last_user)
             if _fallback_command:
-                logger.warning(
-                    "[agent-intent] enforced read-only workspace action after non-tool round: %s",
-                    _fallback_command,
-                )
+                logger.warning("[agent-intent] enforced read-only workspace action after non-tool round")
                 round_response = ""
                 tool_blocks = [
                     ToolBlock("host_shell", json.dumps({"command": _fallback_command}))
@@ -29336,10 +29726,7 @@ async def stream_agent_loop(
         ):
             _fallback_command = _tui_local_fallback_shell_command(_last_user)
             if _fallback_command:
-                logger.warning(
-                    "[agent-intent] recovered local request with host_shell: %s",
-                    _fallback_command,
-                )
+                logger.warning("[agent-intent] recovered local request with host_shell")
                 tool_blocks = [
                     ToolBlock(
                         "host_shell",
@@ -29388,10 +29775,7 @@ async def stream_agent_loop(
         ):
             _fallback_command = _tui_local_fallback_shell_command(_last_user)
             if _fallback_command:
-                logger.warning(
-                    "[agent-intent] enforced test action after non-tool round: %s",
-                    _fallback_command,
-                )
+                logger.warning("[agent-intent] enforced test action after non-tool round")
                 round_response = ""
                 tool_blocks = [
                     ToolBlock(
@@ -29416,10 +29800,7 @@ async def stream_agent_loop(
         ):
             _fallback_command = _tui_local_fallback_shell_command(_last_user)
             if _fallback_command:
-                logger.warning(
-                    "[agent-intent] enforced bash-block action after non-tool round: %s",
-                    _fallback_command,
-                )
+                logger.warning("[agent-intent] enforced bash-block action after non-tool round")
                 round_response = ""
                 tool_blocks = [
                     ToolBlock(
@@ -30327,10 +30708,7 @@ async def stream_agent_loop(
             native_tool_calls = []
             converted_calls = []
             used_native = False
-            logger.info(
-                "[agent] forced manage_notes fallback for obvious notes request: %s",
-                _tool_args,
-            )
+            logger.info("[agent] forced manage_notes fallback for obvious notes request")
 
         if tool_blocks:
             _artifact_no_action_rounds = 0
@@ -32346,6 +32724,29 @@ async def stream_agent_loop(
         budget_hit = False
         local_network_budget_hit = False
         local_inspection_budget_hit = False
+        if _active_route_state.get("spec_offered") and os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() == "strict" and tool_blocks and not used_native and _is_api_model:
+            # Ajax Spec with a native-API model: a round without a native call
+            # carries only harness-synthesized recovery blocks. Drop them all.
+            logger.info("[spec-harness] dropped %d synthesized tool block(s) (no native call): %s",
+                        len(tool_blocks), [b.tool_type for b in tool_blocks])
+            tool_blocks = []; converted_calls = []
+        if (
+            _active_route_state.get("spec_offered") and os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() == "strict" and used_native and tool_blocks
+            and len(converted_calls) == len(tool_blocks)
+        ):
+            # Ajax Spec: only the model's own native calls run; harness-
+            # synthesized recovery blocks (no native call) are dropped. When
+            # converted_calls was reset (singleton collapse) keep every block.
+            _spec_keep = [
+                i for i in range(len(tool_blocks))
+                if i < len(converted_calls) and converted_calls[i] is not None
+            ]
+            if len(_spec_keep) != len(tool_blocks):
+                logger.info("[spec-harness] dropped %d synthesized tool block(s): %s",
+                            len(tool_blocks) - len(_spec_keep),
+                            [tool_blocks[i].tool_type for i in range(len(tool_blocks)) if i not in _spec_keep])
+                tool_blocks = [tool_blocks[i] for i in _spec_keep]
+                converted_calls = [converted_calls[i] for i in _spec_keep]
         for i, block in enumerate(tool_blocks):
             native_call = converted_calls[i] if i < len(converted_calls) else None
             tool_call_id = _resolved_tool_call_id(
@@ -32672,8 +33073,7 @@ async def stream_agent_loop(
                             full_command = block.content
                             cmd_display = full_command
                             logger.info(
-                                "Normalized manage_notes list/search follow-up to update recent note id: %s",
-                                _recent_note_id,
+                                "Normalized manage_notes list/search follow-up to update recent note by ID",
                             )
                         elif _recent_note_title and _content_update:
                             _note_args = {
@@ -32685,8 +33085,7 @@ async def stream_agent_loop(
                             full_command = block.content
                             cmd_display = full_command
                             logger.info(
-                                "Normalized manage_notes list/search follow-up to update recent note title: %s",
-                                _recent_note_title,
+                                "Normalized manage_notes list/search follow-up to update recent note by title",
                             )
                     elif (
                         _note_action in {"update", "delete", "toggle_item"}
@@ -32707,11 +33106,7 @@ async def stream_agent_loop(
                             block = type(block)(block.tool_type, json.dumps(_note_args))
                             full_command = block.content
                             cmd_display = full_command
-                            logger.info(
-                                "Resolved manage_notes %s follow-up to recent note id: %s",
-                                _note_action,
-                                _recent_note_id,
-                            )
+                            logger.info("Resolved manage_notes %s follow-up to recent note", _note_action)
 
             if block.tool_type == "read_file":
                 _requested_file = _first_explicit_workspace_file(_last_user)
@@ -32732,10 +33127,7 @@ async def stream_agent_loop(
                     block = type(block)(block.tool_type, _requested_file)
                     full_command = _requested_file
                     cmd_display = _requested_file
-                    logger.info(
-                        "Normalized stale read path to user-named file: %s",
-                        _requested_file,
-                    )
+                    logger.info("Normalized stale read path to user-named file")
 
             if block.tool_type == "manage_memory":
                 _memory_lines = str(full_command or "").strip().splitlines()
@@ -32778,9 +33170,8 @@ async def stream_agent_loop(
                             full_command = block.content
                             cmd_display = full_command
                             logger.info(
-                                "Resolved manage_memory %s follow-up to recent memory id: %s",
+                                "Resolved manage_memory %s follow-up to recent memory",
                                 _memory_action,
-                                _recent_memory_id,
                             )
 
             if block.tool_type == "manage_tasks":
@@ -32804,11 +33195,7 @@ async def stream_agent_loop(
                         block = type(block)(block.tool_type, json.dumps(_task_args))
                         full_command = block.content
                         cmd_display = full_command
-                        logger.info(
-                            "Bound ordinal manage_tasks %s to prior list id: %s",
-                            _task_action,
-                            _ordinal_task_id,
-                        )
+                        logger.info("Bound ordinal manage_tasks %s to prior list", _task_action)
                     if (
                         _task_action in {"list", "edit", "update", "delete", "pause", "resume"}
                         and _looks_like_recent_reference(_last_user, "task")
@@ -32831,11 +33218,7 @@ async def stream_agent_loop(
                             block = type(block)(block.tool_type, json.dumps(_task_args))
                             full_command = block.content
                             cmd_display = full_command
-                            logger.info(
-                                "Resolved manage_tasks %s follow-up to recent task id: %s",
-                                _task_action,
-                                _recent_task_id,
-                            )
+                            logger.info("Resolved manage_tasks %s follow-up to recent task", _task_action)
 
             if block.tool_type == "manage_documents":
                 try:
@@ -32872,10 +33255,7 @@ async def stream_agent_loop(
                         full_command = block.content
                         cmd_display = full_command
                         _document_action = "list"
-                        logger.info(
-                            "Normalized manage_documents absence verification to search: %s",
-                            _document_absence_title,
-                        )
+                        logger.info("Normalized manage_documents absence verification to search")
                     if _document_action in {"create", "create_document", "add", "new"}:
                         _title = str(
                             _document_args.get("title")
@@ -32909,10 +33289,7 @@ async def stream_agent_loop(
                             block = type(block)("create_document", f"{_title}\n{_language}\n{_content}")
                             full_command = block.content
                             cmd_display = full_command
-                            logger.info(
-                                "Normalized manage_documents create action to create_document: %s",
-                                _title,
-                            )
+                            logger.info("Normalized manage_documents create action to create_document")
                     if (
                         _document_action in {"delete", "remove", "read", "view", "open", "get"}
                         and _looks_like_recent_reference(_last_user, "document")
@@ -32926,9 +33303,8 @@ async def stream_agent_loop(
                             full_command = block.content
                             cmd_display = full_command
                             logger.info(
-                                "Resolved manage_documents %s follow-up to recent document id: %s",
+                                "Resolved manage_documents %s follow-up to recent document",
                                 _document_action,
-                                _recent_document_id,
                             )
 
             if block.tool_type == "host_shell" and _tui_local_network_turn:
@@ -33033,11 +33409,7 @@ async def stream_agent_loop(
                 )
                 if normalized_workspace:
                     normalized_command, normalize_reason = normalized_workspace
-                    logger.info(
-                        "Normalized TUI workspace host command (%s): %s",
-                        normalize_reason,
-                        normalized_command,
-                    )
+                    logger.info("Normalized TUI workspace host command (%s)", normalize_reason)
                     block = type(block)(block.tool_type, normalized_command)
                     full_command = normalized_command
                     cmd_display = normalized_command
@@ -33100,11 +33472,7 @@ async def stream_agent_loop(
                         block = type(block)(block.tool_type, normalized_calendar_command)
                         full_command = normalized_calendar_command
                         cmd_display = normalized_calendar_command
-                        logger.info(
-                            "Bound ordinal manage_calendar %s to prior list uid: %s",
-                            _calendar_action,
-                            _ordinal_event_uid,
-                        )
+                        logger.info("Bound ordinal manage_calendar %s to prior list", _calendar_action)
                     if _calendar_action == "delete_event":
                         _delete_summary = _parse_qwen_explicit_calendar_delete(_last_user)
                         misplaced_summary = str(
@@ -33129,10 +33497,7 @@ async def stream_agent_loop(
                                 _calendar_args,
                                 ensure_ascii=False,
                             )
-                            logger.info(
-                                "Normalized calendar delete summary: %s",
-                                _calendar_args["summary"],
-                            )
+                            logger.info("Normalized calendar delete summary")
                             block = type(block)(block.tool_type, normalized_calendar_command)
                             full_command = normalized_calendar_command
                             cmd_display = normalized_calendar_command
@@ -33172,10 +33537,7 @@ async def stream_agent_loop(
                                 _calendar_args,
                                 ensure_ascii=False,
                             )
-                            logger.info(
-                                "Normalized calendar list follow-up to update recent event uid: %s",
-                                _recent_event_uid,
-                            )
+                            logger.info("Normalized calendar list follow-up to update recent event")
                             block = type(block)(block.tool_type, normalized_calendar_command)
                             full_command = normalized_calendar_command
                             cmd_display = normalized_calendar_command
@@ -33200,9 +33562,8 @@ async def stream_agent_loop(
                             full_command = normalized_calendar_command
                             cmd_display = normalized_calendar_command
                             logger.info(
-                                "Resolved manage_calendar %s follow-up to recent event uid: %s",
+                                "Resolved manage_calendar %s follow-up to recent event",
                                 _calendar_action,
-                                _recent_event_uid,
                             )
                     _normalized_calendar_args, _calendar_changed = _normalize_calendar_list_range_args(
                         _calendar_args,
@@ -33223,10 +33584,7 @@ async def stream_agent_loop(
                             _normalized_calendar_args,
                             ensure_ascii=False,
                         )
-                        logger.info(
-                            "Normalized manage_calendar relative date to concrete dates: %s",
-                            normalized_calendar_command,
-                        )
+                        logger.info("Normalized manage_calendar relative date to concrete dates")
                         block = type(block)(block.tool_type, normalized_calendar_command)
                         full_command = normalized_calendar_command
                         cmd_display = normalized_calendar_command
@@ -33313,11 +33671,7 @@ async def stream_agent_loop(
                 full_command = bounded_command
                 cmd_display = bounded_command
                 broad_host_read_reason = None
-                logger.info(
-                    "Bounded broad TUI host read: %s (%s)",
-                    bounded_command,
-                    bounded_reason,
-                )
+                logger.info("Bounded broad TUI host read (%s)", bounded_reason)
             _auto_local_media_evidence = bool(
                 _local_media_evidence_required_block
                 and _local_media_evidence_block_count == 0
@@ -33640,7 +33994,8 @@ async def stream_agent_loop(
                                 ),
                             }
                         if (
-                            (_qwen38_tool_router or _full_inventory_mode) and (_pure_web_turn or _contextual_public_web_followup)
+                            not (_active_route_state.get("spec_offered") and os.getenv("ODYSSEUS_SPEC_MODE", "strict").strip().lower() == "strict" and block.tool_type == "private_browser")
+                            and (_qwen38_tool_router or _full_inventory_mode) and (_pure_web_turn or _contextual_public_web_followup)
                             and not _artifact_creation_requested
                             and (block.tool_type == "web_search" or _web_execution_budget.searches)
                             and not _web_execution_budget.admit(
@@ -33994,7 +34349,8 @@ async def stream_agent_loop(
                             client_runtime_context=client_runtime_context,
                         )
                     except Exception as _browser_exc:
-                        _browser_result = {"error": str(_browser_exc), "exit_code": 1}
+                        logger.warning("Private browser fallback failed: %s", _browser_exc)
+                        _browser_result = {"error": f"Browser fallback failed ({type(_browser_exc).__name__})", "exit_code": 1}
                     _browser_output = str(_browser_result.get("output") or _browser_result.get("error") or "")
                     yield f'data: {json.dumps({"type": "tool_output", "tool": "private_browser", "command": _browser_url, "output": _truncate(_browser_output), "exit_code": _browser_result.get("exit_code")})}\n\n'
                     if (
@@ -34270,6 +34626,10 @@ async def stream_agent_loop(
                     tool_output_data["tool_args"] = _email_tool_args
             if tool_call_id:
                 tool_output_data.update({"call_id": tool_call_id, "tool_call_id": tool_call_id})
+            if block.tool_type == "manage_notes" and result.get("agent_edit") and result.get("note_id"):
+                # A chat started from a note changed it: the Notes window
+                # follows the edit and offers Undo (core.note_agent_scope).
+                tool_output_data["note_edit"] = {"note_id": result["note_id"]}
             if is_doc_tool and "action" in result:
                 tool_output_data.update({
                     "doc_id": result.get("doc_id"),
@@ -34557,8 +34917,7 @@ async def stream_agent_loop(
                     converted_calls.append({})
                     full_response = ""
                     logger.info(
-                        "[agent-intent] queued search_emails after unresolved contact lookup for send recipient=%s",
-                        _send_lookup_name,
+                        "[agent-intent] queued search_emails after unresolved contact lookup for send",
                     )
 
             if (
@@ -34829,7 +35188,10 @@ async def stream_agent_loop(
                 _notes_mutation_terminal = _notes_terminal_action in {
                     "add", "create", "new", "save", "remind",
                     "update", "edit", "delete", "remove", "toggle_item",
-                }
+                } and not _notes_read_this_turn
+                if (_notes_terminal_action in {"list", "search", "find", "view"}
+                        and tool_result_is_successful(result)):
+                    _notes_read_this_turn = True
             if (
                 (_ody_qwen_finetune_model or _qwen38_tool_router or _notes_mutation_terminal)
                 and _deterministic_terminal_eligible
@@ -35520,11 +35882,7 @@ async def stream_agent_loop(
                                 "arguments": _auto_content,
                             })
                     _private_browser_product_search_done = True
-                    logger.info(
-                        "[agent] queued deterministic storefront search ref=%s query=%r",
-                        _search_ref,
-                        _product_query,
-                    )
+                    logger.info("[agent] queued deterministic storefront search")
             elif (
                 block.tool_type == "private_browser"
                 and _html_artifact_browser_queued
@@ -37641,7 +37999,7 @@ async def stream_agent_loop(
         # overlapping query has already been made distinct above with an
         # official-source qualifier, and this fallback cannot loop.
         if _retry_query:
-            logger.info("[agent] running one-shot web retry after retry preamble: %r", _retry_query[:180])
+            logger.info("[agent] running one-shot web retry after retry preamble")
             yield (
                 "data: "
                 + json.dumps({
@@ -37674,7 +38032,7 @@ async def stream_agent_loop(
                 logger.warning("[agent] web retry-preamble fallback failed: %s", _retry_exc)
                 _retry_desc = "web_search"
                 _retry_result = {
-                    "error": str(_retry_exc),
+                    "error": f"Web retry fallback failed ({type(_retry_exc).__name__})",
                     "exit_code": 1,
                     "output": "",
                 }

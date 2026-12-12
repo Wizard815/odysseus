@@ -29,6 +29,28 @@ def _owner(value):
     return str(value or "").strip().casefold()
 
 
+def _owner_created(owner):
+    """The owner account's creation stamp at admission, or None.
+
+    Stored on the authority so a long agent run that outlives its account
+    cannot write as a same-named account created later (see
+    core.auth.AuthManager.account_mutation_guard).
+    """
+    if not owner:
+        return None
+    try:
+        from src.owner_identity import auth_disabled
+        if auth_disabled():
+            return None
+        from core.auth import get_auth_manager
+        stamp = get_auth_manager().get_user_created_stamp(owner)
+    except Exception:
+        return None
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return None
+    return float(stamp)
+
+
 def _pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -128,6 +150,8 @@ class RequestAuthority:
     job_resources: tuple[BackgroundJobResource, ...] | None = None
     browser_sessions: tuple[BrowserSessionResource, ...] | None = None
     browser_pages: tuple[BrowserPageResource, ...] | None = None
+    # The owner account's creation stamp when the request was admitted.
+    owner_created: float | None = None
 
     def __post_init__(self):
         if (not isinstance(self.request_id, str) or not self.request_id
@@ -137,7 +161,8 @@ class RequestAuthority:
                 or len({g.tool for g in self.grants}) != len(self.grants)
                 or not isinstance(self.denied, frozenset)
                 or any(not isinstance(n, str) or canonical_tool(n) != n for n in self.denied)
-                or any(type(v) is not bool for v in (self.block_all, self.disable_mcp, self.inherited))):
+                or any(type(v) is not bool for v in (self.block_all, self.disable_mcp, self.inherited))
+                or (self.owner_created is not None and type(self.owner_created) is not float)):
             raise ValueError("Malformed request authority")
         if self.resource_roots is None:
             roots = ()
@@ -210,9 +235,26 @@ class RequestAuthority:
         return cls(uuid4().hex, _owner(owner), str(session_id or ""), str(workspace or ""),
                    resource_roots=(), backend_resources=(), owned_scopes=(), launch_scopes=(), job_resources=(), browser_sessions=(), browser_pages=())
 
+    @classmethod
+    def admitted_empty(cls, *, owner=None, session_id=None, workspace=None):
+        """No grants, admitted now for the owner's current account.
+
+        ``empty()`` carries no account generation, which the generation fence
+        reads as a revoked account once auth is configured. Use this where
+        new work starts without a parent authority, so it is fenced against
+        a later deletion instead of refused outright.
+        """
+        return replace(cls.empty(owner=owner, session_id=session_id, workspace=workspace),
+                       owner_created=_owner_created(_owner(owner)))
+
     def bound_to(self, *, owner=None, session_id=None, workspace=None):
         return (self.owner == _owner(owner) and self.session_id == str(session_id or "")
                 and self.workspace == str(workspace or ""))
+
+    def owner_is_current(self):
+        from core.account_operations import account_generation_is_current
+
+        return account_generation_is_current(self.owner, self.owner_created)
 
     def restricted(self, operation):
         return (self.block_all or operation.tool in self.denied
@@ -286,7 +328,8 @@ class RequestAuthority:
                 "process_resources": [r.to_dict() for r in self.process_resources],
                 "job_resources": [r.to_dict() for r in self.job_resources],
                 "browser_sessions": [r.to_dict() for r in self.browser_sessions],
-                "browser_pages": [r.to_dict() for r in self.browser_pages]}
+                "browser_pages": [r.to_dict() for r in self.browser_pages],
+                "owner_created": self.owner_created}
 
     @classmethod
     def from_dict(cls, value):
@@ -322,7 +365,9 @@ class RequestAuthority:
                    tuple(ProcessResource.from_dict(r) for r in process_fields["process_resources"]),
                    tuple(BackgroundJobResource.from_dict(r) for r in process_fields["job_resources"]),
                    tuple(BrowserSessionResource.from_dict(r) for r in value["browser_sessions"]) if value["version"] >= 5 else (),
-                   tuple(BrowserPageResource.from_dict(r) for r in value["browser_pages"]) if value["version"] >= 5 else ())
+                   tuple(BrowserPageResource.from_dict(r) for r in value["browser_pages"]) if value["version"] >= 5 else (),
+                   owner_created=(float(value["owner_created"])
+                                  if type(value.get("owner_created")) in (int, float) else None))
 
 
 _BROWSER_READ_ACTIONS = frozenset({"open", "navigate", "snapshot", "text", "read", "find",
@@ -371,6 +416,101 @@ def interpret_request(request_text, *, history=(), workspace=None, active_docume
     return SemanticIntent(families, selected, required_read_operation_for_request(request_text, history))
 
 
+
+def _trusted_local_mcp_request_tools(request_text: str, intent: SemanticIntent) -> set[str]:
+    """Seal local MCP operations from operator declarations and trusted request intent.
+
+    Discovery validates an operator-declared tool but cannot grant it. For the
+    notes family, only an explicit request for local notes admits matching
+    read operations and explicitly requested non-destructive write verbs. Other
+    MCP domains require the user to name the qualified operation explicitly.
+    """
+    from src.tool_capabilities import (
+        LOCAL_MCP_READ_TOOLS_ENV, LOCAL_MCP_WRITE_TOOLS_ENV,
+        _local_mcp_tools, _is_declared_local_mcp_read_tool,
+        _is_declared_local_mcp_write_tool, capabilities_for_tool, ToolEffect,
+    )
+    from src.tool_utils import get_mcp_manager
+
+    manager = get_mcp_manager()
+    if manager is None:
+        return set()
+
+    request = request_text.casefold()
+    local_notes = (
+        intent.selected_tools is None
+        and intent.required_read is None
+        and "notes" in intent.capabilities
+        and re.search(r"\b(?:local|on my computer|on this machine)\b", request)
+    )
+    write_verbs = {
+        "create": r"\b(?:create|add|make)\b",
+        "add": r"\b(?:add|create)\b",
+        "write": r"\bwrite\b",
+        "save": r"\bsave\b",
+        "update": r"\b(?:update|edit|modify|change)\b",
+        "edit": r"\b(?:edit|update|modify|change)\b",
+        "append": r"\bappend\b",
+        "modify": r"\b(?:modify|edit|update|change)\b",
+    }
+    negative_write = re.search(
+        r"\b(?:do not|don't|never|without|no)\s+(?:\w+\s+){0,2}"
+        r"(?:create|add|make|write|save|update|edit|append|modify)\b",
+        request,
+    )
+    declared = _local_mcp_tools(LOCAL_MCP_READ_TOOLS_ENV) | _local_mcp_tools(LOCAL_MCP_WRITE_TOOLS_ENV)
+    admitted = set()
+    for name in sorted(declared):
+        parts = name.split("__", 2)
+        if len(parts) != 3 or parts[0] != "mcp":
+            continue
+        _, server, bare = parts
+        if manager.is_builtin(server):
+            continue
+        conn = manager.get_server_status(server)
+        if conn.get("status") != "connected" or conn.get("transport") != "stdio":
+            continue
+        resource = manager.resource_identity(name)
+        if resource is None or resource.namespace != "mcp" or resource.endpoint_id != f"stdio:{server}":
+            continue
+        rows = manager._tools.get(server, [])
+        row = next((item for item in rows if item.get("name") == bare), None)
+        if row is None:
+            continue
+        read_ok = _is_declared_local_mcp_read_tool(name)
+        write_ok = _is_declared_local_mcp_write_tool(name)
+        if not (read_ok or write_ok):
+            continue
+        caps = capabilities_for_tool(name)
+        if not caps.known or caps.effects != frozenset({
+            ToolEffect.READ_PRIVATE if read_ok else ToolEffect.WRITE_PRIVATE
+        }):
+            continue
+        ann = row.get("annotations") or {}
+        destructive = ann.get("destructiveHint") if isinstance(ann, dict) else getattr(ann, "destructiveHint", None)
+        if destructive is True:
+            continue
+        if write_ok and re.match(r"^(?:delete|remove|erase|destroy|drop|purge)(?:_|$)", bare, re.I):
+            continue
+
+        # Exact qualified names in the trusted request permit any configured
+        # and validated local operation. Model/tool content is not an input.
+        explicitly_named = bool(re.search(
+            r"(?<![A-Za-z0-9_])" + re.escape(name.casefold()) + r"(?![A-Za-z0-9_])",
+            request,
+        ))
+        if not explicitly_named:
+            if not local_notes or not re.search(r"(?:^|_)notes?(?:_|$)", bare, re.I):
+                continue
+            if write_ok:
+                action = bare.split("_", 1)[0].casefold()
+                if action not in write_verbs or not re.search(write_verbs[action], request):
+                    continue
+                if negative_write:
+                    continue
+        admitted.add(name)
+    return admitted
+
 def create_request_authority(request_text, *, owner=None, session_id=None, workspace=None,
                              history=(), policy=None, active_document=False,
                              image_attachment=False, capabilities=None, client_runtime_context=None):
@@ -393,6 +533,7 @@ def create_request_authority(request_text, *, owner=None, session_id=None, works
         tools = {canonical_tool(operation.tool)}
     else:
         operation = None
+    tools.update(_trusted_local_mcp_request_tools(request_text, intent))
     grants = []
     for name in sorted(tools | {"ask_user", "update_plan"}):
         name = canonical_tool(name)
@@ -405,10 +546,11 @@ def create_request_authority(request_text, *, owner=None, session_id=None, works
                 actions |= frozenset(action for action in ("click", "fill", "type", "press", "evaluate", "select")
                                      if re.search(r"\b" + action + r"\b", request_text, re.I))
         if operation is not None and name == canonical_tool(operation.tool):
-            inputs = frozenset({ExactOperation.normalize(name, _json(dict(operation.args))).input})
+            inputs = frozenset({ExactOperation.normalize(name, _json(operation.execution_args())).input})
         grants.append(OperationGrant(name, actions, inputs))
     authority = RequestAuthority(uuid4().hex, _owner(owner), str(session_id or ""),
-                                 str(workspace or ""), tuple(grants))
+                                 str(workspace or ""), tuple(grants),
+                                 owner_created=_owner_created(_owner(owner)))
     if client_runtime_context is not None:
         from src.agent_runtime.remote_resources import seal_backends
         authority = replace(authority, backend_resources=seal_backends(
@@ -440,9 +582,12 @@ def require_user_approval_request(request):
 def request_authority_for_http(request, request_text, **context):
     """Known tool loopback is a continuation, never a fresh user grant source."""
     if is_internal_tool_request(request):
-        return RequestAuthority.empty(owner=context.get("owner"),
+        return RequestAuthority.admitted_empty(owner=context.get("owner"),
             session_id=context.get("session_id"), workspace=context.get("workspace")).restrict(context.get("policy"))
-    return create_request_authority(request_text, **context)
+    authority = create_request_authority(request_text, **context)
+    if hasattr(request.state, "owner_created"):
+        authority = replace(authority, owner_created=request.state.owner_created)
+    return authority
 
 
 @contextmanager
@@ -488,12 +633,12 @@ def with_request_authority(func):
             if parent is not None:
                 authority = parent
             elif approval is not None:
-                authority = approval.pending.request_authority or RequestAuthority.empty(
+                authority = approval.pending.request_authority or RequestAuthority.admitted_empty(
                     owner=parameters.get("owner"), session_id=parameters.get("session_id"),
                     workspace=parameters.get("workspace"))
             elif (parameters.get("_parent_run_id") or parameters.get("_is_teacher_run")
                   or parameters.get("workload") == "background"):
-                authority = RequestAuthority.empty(owner=parameters.get("owner"),
+                authority = RequestAuthority.admitted_empty(owner=parameters.get("owner"),
                     session_id=parameters.get("session_id"), workspace=parameters.get("workspace"))
             else:
                 authority = create_request_authority(_request_text(parameters.get("messages")),
@@ -542,7 +687,7 @@ def seal_task_authority(prompt, task_type, action, *, owner=None, parent_authori
                 (*authority.backend_resources, backend))))
     parent = active_request_authority() if parent_authority is MISSING_AUTHORITY else parent_authority
     if parent_authority is None:
-        parent = RequestAuthority.empty(owner=owner)
+        parent = RequestAuthority.admitted_empty(owner=owner)
     if parent is not None:
         authority = parent.intersect(replace(authority, session_id=parent.session_id,
                                             workspace=parent.workspace,
