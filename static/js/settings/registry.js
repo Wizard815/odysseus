@@ -73,6 +73,8 @@ export const SETTINGS_PANELS = Object.freeze([
     id: 'argos',
     label: 'Argos',
     group: 'models',
+    // routes/argos_routes.py is admin-only.
+    adminOnly: true,
     keywords: ['argos', 'llama-swap', 'model server', 'profiles', 'gpu', 'api token'],
   }),
   definePanel({

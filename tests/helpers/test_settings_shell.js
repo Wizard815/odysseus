@@ -267,6 +267,7 @@ function buildFixture(document) {
   };
 
   const panelIds = [
+    'argos',
     'services',
     'added-models',
     'ai',
@@ -408,6 +409,7 @@ function moduleSource(relativePath) {
   check(
     'Settings registry preserves the existing sidebar panel order',
     registryPanelIds === [
+      'argos',
       'services',
       'added-models',
       'ai',

@@ -1892,28 +1892,20 @@ def _migrate_add_mode_column():
         except Exception:
             pass
 
-def _migrate_add_mcp_disabled_server_ids_column():
+def _migrate_add_mcp_disabled_server_ids_column(target_engine=None):
     """Add mcp_disabled_server_ids column to sessions table if it doesn't exist."""
-    import sqlite3
-    db_path = DATABASE_URL.replace("sqlite:///", "")
-    if not os.path.exists(db_path):
-        return
-    conn = None
+    eff_engine = target_engine if target_engine is not None else engine
     try:
-        conn = sqlite3.connect(db_path)
-        cursor = conn.execute("PRAGMA table_info(sessions)")
-        columns = [row[1] for row in cursor.fetchall()]
-        if "mcp_disabled_server_ids" not in columns:
-            conn.execute("ALTER TABLE sessions ADD COLUMN mcp_disabled_server_ids TEXT")
-            conn.commit()
-            logging.getLogger(__name__).info("Migrated: added 'mcp_disabled_server_ids' column to sessions")
+        with eff_engine.begin() as connection:
+            schema = inspect(connection)
+            if not schema.has_table("sessions"):
+                return
+            columns = {column["name"] for column in schema.get_columns("sessions")}
+            if "mcp_disabled_server_ids" not in columns:
+                connection.execute(text("ALTER TABLE sessions ADD COLUMN mcp_disabled_server_ids TEXT"))
+                logger.info("Migrated: added 'mcp_disabled_server_ids' column to sessions")
     except Exception as e:
-        logging.getLogger(__name__).warning(f"Migration check for mcp_disabled_server_ids failed: {e}")
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        logger.warning(f"Migration check for mcp_disabled_server_ids failed: {e}")
 
 
 def _migrate_add_folder_column():

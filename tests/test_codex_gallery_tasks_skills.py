@@ -2,6 +2,7 @@
 tokens. Each needs its own scope, and the wrapped route sees the token's owner,
 never the "api" pseudo-user."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from fastapi import APIRouter, HTTPException
@@ -51,7 +52,10 @@ def _endpoint(router, path, method):
 
 
 def _request(scopes):
-    request = Request({"type": "http", "method": "GET", "path": "/api/codex", "headers": [], "state": {}})
+    # capabilities() reads request.app.state.auth_manager (upstream's cookbook
+    # admin check), so the fake request needs an app with an empty state.
+    app = SimpleNamespace(state=SimpleNamespace())
+    request = Request({"type": "http", "method": "GET", "path": "/api/codex", "headers": [], "state": {}, "app": app})
     request.state.api_token = True
     request.state.api_token_owner = "alice"
     request.state.api_token_scopes = list(scopes)
