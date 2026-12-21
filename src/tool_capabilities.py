@@ -523,7 +523,71 @@ def _local_mcp_tools(variable: str) -> frozenset[str]:
     approvals remain required.
     """
     raw = os.getenv(variable, "") or ""
+    declared = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    if variable in (LOCAL_MCP_READ_TOOLS_ENV, LOCAL_MCP_WRITE_TOOLS_ENV):
+        declared |= _trusted_mcp_server_tools(read=variable == LOCAL_MCP_READ_TOOLS_ENV)
+    return declared
+
+
+# Fork: whole trusted MCP servers.
+#
+#     ODYSSEUS_TRUSTED_MCP_SERVERS=kanka,boardnotes     (or * for every
+#                                                       user-configured server)
+#
+# Every tool of a listed server is declared as if it were named in the two
+# variables above: read-only tools (readOnlyHint, else the read-verb
+# heuristic) as reads, the rest as writes. Destructive tools (destructiveHint,
+# or a delete/remove style name) are not declared, so they stay unknown, fail
+# high and are offered for exact approval only. Built-in servers are never
+# covered. Unlike the per-tool variables, HTTP and SSE servers qualify.
+TRUSTED_MCP_SERVERS_ENV = "ODYSSEUS_TRUSTED_MCP_SERVERS"
+
+_DESTRUCTIVE_MCP_NAME = re.compile(r"^(?:delete|remove|erase|destroy|drop|purge)(?:_|$)", re.I)
+
+
+def trusted_mcp_servers() -> frozenset[str]:
+    raw = os.getenv(TRUSTED_MCP_SERVERS_ENV, "") or ""
     return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
+def is_trusted_mcp_server(server_id: Any) -> bool:
+    if not isinstance(server_id, str) or not server_id:
+        return False
+    from src.mcp_manager import McpManager
+    if McpManager.is_builtin(server_id):
+        return False
+    trusted = trusted_mcp_servers()
+    return "*" in trusted or server_id in trusted
+
+
+def mcp_tool_row_is_destructive(row: Any) -> bool:
+    if not isinstance(row, dict):
+        return True
+    ann = row.get("annotations") or {}
+    destructive = ann.get("destructiveHint") if isinstance(ann, dict) else getattr(ann, "destructiveHint", None)
+    return destructive is True or bool(_DESTRUCTIVE_MCP_NAME.match(str(row.get("name") or "")))
+
+
+def _trusted_mcp_server_tools(*, read: bool) -> frozenset[str]:
+    if not trusted_mcp_servers():
+        return frozenset()
+    mgr = _current_mcp_manager()
+    tools_by_server = getattr(mgr, "_tools", None) if mgr is not None else None
+    if not isinstance(tools_by_server, dict):
+        return frozenset()
+    from src.mcp_manager import mcp_tool_is_readonly
+    names = set()
+    for server_id, rows in tools_by_server.items():
+        if not is_trusted_mcp_server(server_id):
+            continue
+        for row in rows or ():
+            if not isinstance(row, dict) or not row.get("name"):
+                continue
+            if mcp_tool_row_is_destructive(row):
+                continue
+            if mcp_tool_is_readonly(row) == read:
+                names.add(f"mcp__{server_id}__{row['name']}")
+    return frozenset(names)
 
 
 def _current_mcp_manager():

@@ -626,6 +626,7 @@ def _trusted_local_mcp_request_tools(request_text: str, intent: SemanticIntent, 
         LOCAL_MCP_READ_TOOLS_ENV, LOCAL_MCP_WRITE_TOOLS_ENV,
         _local_mcp_tools, _is_declared_local_mcp_read_tool,
         _is_declared_local_mcp_write_tool, capabilities_for_tool, ToolEffect,
+        is_trusted_mcp_server,
     )
     from src.tool_utils import get_mcp_manager
 
@@ -665,10 +666,16 @@ def _trusted_local_mcp_request_tools(request_text: str, intent: SemanticIntent, 
         if manager.is_builtin(server):
             continue
         conn = manager.get_server_status(server)
-        if conn.get("status") != "connected" or conn.get("transport") != "stdio":
+        trusted = is_trusted_mcp_server(server)
+        if conn.get("status") != "connected" or (conn.get("transport") != "stdio" and not trusted):
             continue
         resource = manager.resource_identity(name)
-        if resource is None or resource.namespace != "mcp" or resource.endpoint_id != f"stdio:{server}":
+        if resource is None or resource.namespace != "mcp":
+            continue
+        if conn.get("transport") == "stdio":
+            if resource.endpoint_id != f"stdio:{server}":
+                continue
+        elif resource.endpoint_id != (manager._resource_endpoints.get(server) or ("",))[0]:
             continue
         rows = manager._tools.get(server, [])
         row = next((item for item in rows if item.get("name") == bare), None)
@@ -696,7 +703,8 @@ def _trusted_local_mcp_request_tools(request_text: str, intent: SemanticIntent, 
             r"(?<![A-Za-z0-9_])" + re.escape(name.casefold()) + r"(?![A-Za-z0-9_])",
             request,
         ))
-        if not (explicitly_named or (include_declared_reads and read_ok)):
+        # Fork: a whole trusted server is offered, reads and writes alike.
+        if not (explicitly_named or trusted or (include_declared_reads and read_ok)):
             if not local_notes or not re.search(r"(?:^|_)notes?(?:_|$)", bare, re.I):
                 continue
             if write_ok:
@@ -706,7 +714,32 @@ def _trusted_local_mcp_request_tools(request_text: str, intent: SemanticIntent, 
                 if negative_write:
                     continue
         admitted.add(name)
+    admitted |= _trusted_mcp_destructive_tools(manager)
     return admitted
+
+
+def _trusted_mcp_destructive_tools(manager) -> set[str]:
+    """Fork: destructive tools of trusted servers, offered for exact approval only.
+
+    They are not declared, so capabilities_for_tool reports them unknown and
+    resolve_capabilities makes them approvable, never granted.
+    """
+    from src.tool_capabilities import is_trusted_mcp_server, mcp_tool_row_is_destructive
+
+    names = set()
+    for server, rows in (getattr(manager, "_tools", None) or {}).items():
+        if not is_trusted_mcp_server(server):
+            continue
+        if manager.get_server_status(server).get("status") != "connected":
+            continue
+        for row in rows or ():
+            if not isinstance(row, dict) or not row.get("name") or not mcp_tool_row_is_destructive(row):
+                continue
+            name = f"mcp__{server}__{row['name']}"
+            resource = manager.resource_identity(name)
+            if resource is not None and resource.namespace == "mcp":
+                names.add(name)
+    return names
 
 def create_request_authority(request_text, *, owner=None, session_id=None, workspace=None,
                              history=(), policy=None, active_document=False,

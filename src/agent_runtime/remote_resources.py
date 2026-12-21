@@ -203,6 +203,27 @@ class BoundBackendOperation:
             raise ResourceIdentityError("Backend resource identity changed")
 
 
+def _resealed_mcp_reconnect(authority, current):
+    """Fork: accept an MCP resource whose only change is a new connection.
+
+    A reconnect gives the server a new connection incarnation, so every call
+    after it failed with "outside sealed request scope" for the rest of the
+    turn. The request still sealed this exact tool on this exact configured
+    endpoint for this owner; only a fresh session was opened to it. Anything
+    else (another endpoint, tool, server or owner, or an inherited/delegated
+    authority) still fails closed.
+    """
+    if authority.inherited or not isinstance(current, ExternalResource) or current.namespace != "mcp":
+        return False
+    for sealed in authority.backend_resources:
+        if (isinstance(sealed, ExternalResource) and sealed.namespace == "mcp"
+                and (sealed.endpoint_id, sealed.server_id, sealed.tool_id, sealed.owner)
+                == (current.endpoint_id, current.server_id, current.tool_id, current.owner)
+                and sealed.incarnation != current.incarnation):
+            return True
+    return False
+
+
 def bind_backend_for_operation(authority, operation, *, context=None, approved=None, exact_admission=False):
     current = resolve_backend(operation.transport_tool, context=context, content=operation.input, owner=authority.owner)
     native = NativeBackendResource(operation.transport_tool)
@@ -214,6 +235,9 @@ def bind_backend_for_operation(authority, operation, *, context=None, approved=N
             raise ResourceIdentityError("Approved backend binding changed")
         selected = approved.resource
     elif current in authority.backend_resources:
+        selected = current
+    elif _resealed_mcp_reconnect(authority, current):
+        # Fork: the same configured MCP server reconnected during the turn.
         selected = current
     elif native in authority.backend_resources:
         selected = native
@@ -233,7 +257,8 @@ def bind_backend_for_operation(authority, operation, *, context=None, approved=N
         if name in load_mcp_disabled_map().get(server, ()):
             raise ResourceIdentityError("MCP tool is disabled by the current server policy")
     if ((isinstance(selected, ExternalResource) or authority.inherited)
-            and selected not in authority.backend_resources):
+            and selected not in authority.backend_resources
+            and not _resealed_mcp_reconnect(authority, selected)):
         if not (exact_admission and approved is not None and not authority.inherited):
             raise ResourceIdentityError("Backend exceeds parent/request scope")
     bound = BoundBackendOperation(selected, authority.request_id, authority.owner, authority.session_id,

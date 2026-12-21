@@ -7,7 +7,7 @@ def registered_schemas(authority):
 
     schemas = list(FUNCTION_TOOL_SCHEMAS)
     declared = {grant.tool for grant in authority.grants} | authority.approvable
-    declared = {name for name in declared if name.startswith('mcp__')}
+    declared = {name for name in declared if name.startswith('mcp__')} - set(authority.denied)
     if declared and not authority.disable_mcp and not authority.block_all:
         manager = get_mcp_manager()
         if manager is not None:

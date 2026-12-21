@@ -5335,7 +5335,19 @@ def setup_chat_routes(
                         if _raw:
                             _session_mcp_disabled_ids = set(json.loads(_raw))
                     except Exception:
-                        logger.debug("Per-chat MCP toggle lookup failed for session %s", session, exc_info=True)
+                        logger.warning("Per-chat MCP toggle lookup failed for session %s", session, exc_info=True)
+                    _turn_disabled_tools = disabled_tools
+                    _turn_request_authority = _request_authority
+                    if _session_mcp_disabled_ids:
+                        # The sealed request authority is what the canonical
+                        # runtime enforces, so the switched-off servers'
+                        # tools are denied there, not only in disabled_tools.
+                        from src.agent_loop import _session_mcp_disabled_tool_names
+                        _session_mcp_denied = _session_mcp_disabled_tool_names(_session_mcp_disabled_ids)
+                        if _session_mcp_denied:
+                            _turn_disabled_tools = set(disabled_tools or ()) | _session_mcp_denied
+                            if _request_authority is not None:
+                                _turn_request_authority = _request_authority.restrict(disabled_tools=_session_mcp_denied)
 
                     _agent_stream = _stream_agent_with_execution_bridge(
                         _external_execution_bridge(client_runtime_context),
@@ -5353,7 +5365,7 @@ def setup_chat_routes(
                         active_email=active_email_ctx,
                         session_id=session,
                         history_session=sess,
-                        disabled_tools=disabled_tools if disabled_tools else None,
+                        disabled_tools=_turn_disabled_tools if _turn_disabled_tools else None,
                         tool_policy=tool_policy,
                         owner=_user,
                         fallbacks=_foreground_candidates[1:],
@@ -5364,7 +5376,7 @@ def setup_chat_routes(
                         approved_plan=approved_plan or None,
                         workspace=workspace or None,
                         turn_contract=_turn_contract,
-                        request_authority=_request_authority,
+                        request_authority=_turn_request_authority,
                         uploaded_files=ctx.uploaded_files,
                         session_mcp_disabled_server_ids=_session_mcp_disabled_ids,
                         defer_context_shaping=_foreground_policy.enabled,
