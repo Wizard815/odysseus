@@ -1,31 +1,50 @@
-# Handoff: odysseus
+# HANDOFF: odysseus
 
-For any model or person picking this repo up without the earlier chats. Written 2026-12-24. Code and docs in this repo win over this page when they differ.
+State on 2026-12-24.
 
-Wizard's fork of Odysseus.
+## What this is
 
-## Read first
-- **Read the longer notes too:** this repo's branch `handoff` has its own `HANDOFF.md` with branches, build steps and ordered tasks. The plan below is newer.
-- `README.md`, `ROADMAP.md`.
-- Handoff share: `threads/odysseus-mcp-cleanup.md`.
+Fork of odysseus-dev/odysseus: a self-hosted AI workspace (chat, agents, MCP tools, documents). It uses Argos as its model host. Default branch: `dev`. License AGPL-3.0, which cannot be changed.
 
-## Where things stand
-- Default branch is `dev`, the safe one to deploy.
-- PR 2 merges upstream with a new agent loop. It is held back on purpose. Its fixes (`df16a32`) passed on a test copy on 2026-12-21, except one: a server that reconnects after it already answered in the same turn fails on its next call. Branch `handoff` holds PR 2, so don't deploy that branch.
+## State
+
+- PR 2 was merged into `dev` on 2026-12-24 (`4168bd66`). It brings 99 upstream commits, including Harness V2, which replaces the agent loop.
+- **Do not deploy `dev` yet.** The last commit with the old, proven agent loop is `730382e6c`. Deploy or go back to that until the retest below passes.
+- `handoff` has the same code as `dev`.
+- Why: the first real test (2026-12-21) found the per-chat Connectors toggle not enforced, third-party MCP tools hidden from the model, and tools dead for the rest of a turn after an MCP reconnect. `df16a320c` fixes them and passed on a test copy, with one fault left: **a server that reconnects after it has already answered in the same turn fails on its next call.** It has not run in production.
 - The fork uses MCP SDK v2 (`mcp>=2`) and upstream pins `mcp<2`. That is about 430 changed lines in `mcp_manager.py`, four rewritten built-in MCP servers, and most of the conflicts at each sync.
 
-## Next steps
-- Not started, left to local models: on a new branch off PR 2, go back to upstream's v1 MCP layer.
-- Keep only small patches on top: HTTP headers (several MCP servers log in with them), the per-chat toggle, trusted servers, the call timeout, the stream-crash guard and the `manage_mcp` hint.
-- Then run the same MCP tests against production, plain upstream (`dd598be`), PR 2 (`df16a32`) and the new branch, and pick the best one with Wizard.
+## Next tasks, in order
 
-## Build and check
-- See `README.md`. Test on a copy with a copy of the data, never on production.
+1. **Retest `dev`** on a separate instance with a copy of the data, never on production:
+   - Set `ODYSSEUS_TRUSTED_MCP_SERVERS=*` (or a comma list of server ids). Without it, third-party MCP tools stay hidden.
+   - Switch a connector off in chat A. Its tools must be gone there and still work in chat B.
+   - Call a tool on an HTTP MCP server.
+   - Restart an MCP server in the middle of a turn. Later calls in that turn must work.
+   - Delete, remove and similar tools must ask for approval on every call.
+2. **Try going back to upstream's v1 MCP layer** on a new branch off `dev` (not started). Keep only small patches on top: HTTP headers (several MCP servers log in with them), the per-chat toggle, trusted servers, the call timeout, the stream-crash guard and the `manage_mcp` hint. Run the same MCP tests against production, plain upstream (`dd598be`), `df16a32` and the new branch, and pick the best with the owner.
+3. Deploy only the version that wins. Reverting the merge is possible (`git revert -m 1 4168bd66`) but makes the next upstream sync harder.
+4. Expect many more "Allow this exact operation?" prompts, even for read-only tools. Ask the owner whether that is acceptable.
+5. Upstream's new `/api/argos` connection panel reports `configured: false`. Not set up yet.
 
-## Don't
-- Don't squash upstream merges.
-- Don't put addresses, hostnames, logins, people's names or keys in this repo. Secrets live in environment files on the servers; docs name the variable only.
-- Don't deploy, restart or change live settings without Wizard's OK. Tag the running image first so there is a way back.
+## Where the fixes live
 
-## The rest of the notes
-The full handoff (all systems, live paths, per-topic notes, project memory) is on the homelab NAS share: `HomeLab/handoff/START-HERE.md`. It isn't in this repo because it holds private details.
+- Per-chat deny: `routes/chat_routes.py` (`stream_with_save`, `_turn_request_authority`) and `canonical_catalog.registered_schemas`.
+- Trusted servers: `src/tool_capabilities.py`, `src/agent_runtime/authority.py`.
+- Reconnect: `src/agent_runtime/remote_resources.py`, `_resealed_mcp_reconnect`.
+
+## Traps
+
+- `@with_request_authority` must sit directly above `stream_agent_loop` in `src/agent_loop.py`. The wrapper restricts authority before the body runs, so a deny inside the loop does nothing.
+- Dropped with the old loop: whole-server MCP expansion, the live schema re-pull, stuck detector, crash safety net and fake-success guard. Tests showed upstream handles the last three fine.
+- Tests: 210 to 260 tests (browser and TLS) fail on plain upstream in a bare container. Compare against an upstream worktree, do not aim for 0.
+- `codex-gallery-tasks-tools` and `archive/fork-dev-2026-10-12` are old lines of about 88 commits each. Do not merge them. Pick single commits if a feature is missing.
+
+## Rules
+
+- Merge upstream with a merge commit. No IP addresses, server paths or tokens in this public repo.
+
+## The live setup
+
+- Do not deploy, restart or change live settings without the owner's OK. Tag the running image first, so there is a way back.
+- The full notes with live paths are on the homelab NAS share, in `HomeLab/rocm` (start at `README.md`) and `HomeLab/handoff` (start at `START-HERE.md`, then `threads/odysseus-mcp-cleanup.md`). They are not here because they hold private details.
