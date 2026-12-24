@@ -8,21 +8,21 @@ Fork of odysseus-dev/odysseus: a self-hosted AI workspace (chat, agents, MCP too
 
 ## State
 
-- `dev` = `730382e6c`, still on the **old** agent loop. This is the safe branch to deploy.
-- **PR 2 is open and deliberately not merged.** Branch `claude/project-thread-lqalil`, head `df16a320c`. It merges 99 upstream commits, including Harness V2, which replaces the agent loop.
-- `handoff` (this branch) = PR 2's head + this file.
+- PR 2 was merged into `dev` on 2026-12-24 (`4168bd66`). It brings 99 upstream commits, including Harness V2, which replaces the agent loop.
+- **Do not deploy `dev` yet.** The last commit with the old, proven agent loop is `730382e6c`. Deploy or go back to that until the retest below passes.
+- `handoff` has the same code as `dev`.
 
-Why it waits: the first real test (2026-12-21) found the per-chat Connectors toggle not enforced, third-party MCP tools hidden from the model, and tools dead for the rest of a turn after an MCP reconnect. `df16a320c` fixes all three, but nobody has run it on a live instance yet.
+Why: the first real test (2026-12-21) found the per-chat Connectors toggle not enforced, third-party MCP tools hidden from the model, and tools dead for the rest of a turn after an MCP reconnect. `df16a320c` fixes all three, but nobody has run it on a live instance yet.
 
 ## Next tasks, in order
 
-1. **Retest PR 2** on a separate instance with a copy of the data, never on production:
+1. **Retest `dev`** on a separate instance with a copy of the data, never on production:
    - Set `ODYSSEUS_TRUSTED_MCP_SERVERS=*` (or a comma list of server ids). Without it, third-party MCP tools stay hidden.
    - Switch a connector off in chat A. Its tools must be gone there and still work in chat B.
    - Call a tool on an HTTP MCP server.
    - Restart an MCP server in the middle of a turn. Later calls in that turn must work.
    - Delete, remove and similar tools must ask for approval on every call.
-2. If all pass, merge PR 2 into `dev` with a merge commit, not a squash.
+2. If all pass, deploy it. If something fails, fix it on a new branch. Reverting the merge is possible (`git revert -m 1 4168bd66`) but makes the next upstream sync harder.
 3. Expect many more "Allow this exact operation?" prompts, even for read-only tools. Ask the owner whether that is acceptable.
 4. Upstream's new `/api/argos` connection panel reports `configured: false`. Not set up yet.
 
@@ -42,3 +42,8 @@ Why it waits: the first real test (2026-12-21) found the per-chat Connectors tog
 ## Rules
 
 - Merge upstream with a merge commit. No IP addresses, server paths or tokens in this public repo.
+
+## The live setup
+
+- Do not deploy, restart or change live settings without the owner's OK. Tag the running image first, so there is a way back.
+- The full notes with live paths are on the homelab NAS share, in `HomeLab/rocm` (start at `README.md`) and `HomeLab/handoff` (start at `START-HERE.md`). They are not here because they hold private details.
