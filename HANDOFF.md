@@ -5,13 +5,14 @@ For any model or person picking this repo up without the earlier chats. Written 
 Wizard's fork of Odysseus.
 
 ## Read first
+- **Read the longer notes too:** this repo's branch `handoff` has its own `HANDOFF.md` with branches, build steps and ordered tasks.
 - `README.md`, `ROADMAP.md`.
 
 ## Where things stand
-- Default branch is `dev`. PR 2 merges upstream and is open.
+- Default branch is `dev`, the safe one to deploy. PR 2 merges upstream with a new agent loop. It is held back on purpose: its first real test found three faults, and the fixes haven't been run live. Branch `handoff` holds PR 2, so don't deploy that branch.
 
 ## Next steps
-- Test PR 2 with Argos, then merge with a merge commit.
+- Retest PR 2 on a copy, following the list on branch `handoff`, then merge with a merge commit.
 
 ## Build and check
 - See `README.md`.
