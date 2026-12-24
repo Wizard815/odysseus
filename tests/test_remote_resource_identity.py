@@ -82,15 +82,48 @@ async def test_qualified_mcp_binds_exact_tool_and_backend(manager):
     assert active_backend_operation() is None
 
 
-@pytest.mark.parametrize("change", ["session", "endpoint", "path", "query", "discovery"])
+async def test_mcp_reconnect_is_resealed_for_admission_but_not_exact_approval(manager):
+    """Fork: the same configured server reconnecting mid-turn keeps the seal.
+
+    A new session is the only change, so a granted call reaches the new
+    session. A pending exact approval is still bound to the old connection.
+    """
+    old = connect(manager)
+    authority = grant("mcp__alpha__read")
+    exact = approval(authority, "mcp__alpha__read", '{"resource":"one"}')
+    new = connect(manager)
+    _, result = await dispatch(authority, "mcp__alpha__read", '{"resource":"one"}')
+    assert result["exit_code"] == 0
+    new.call_tool.assert_awaited_once()
+    _, result = await dispatch(authority, "mcp__alpha__read", '{"resource":"one"}', exact_approval=exact,
+        security_context=ToolRunSecurityContext(external_untrusted_context_seen=True))
+    assert result["failure_kind"] == "resource_identity_denied"
+    old.call_tool.assert_not_awaited()
+    assert not exact._claimed
+
+
+async def test_mcp_reconnect_reseal_fails_closed_for_other_identity(manager):
+    """Fork: only a new connection incarnation is resealed, never another tool or owner."""
+    from src.agent_runtime.remote_resources import _resealed_mcp_reconnect
+
+    connect(manager)
+    authority = grant("mcp__alpha__read")
+    sealed = next(r for r in authority.backend_resources if isinstance(r, ExternalResource))
+    assert _resealed_mcp_reconnect(authority, replace(sealed, incarnation="other"))
+    assert not _resealed_mcp_reconnect(authority, sealed)
+    assert not _resealed_mcp_reconnect(authority, replace(sealed, incarnation="other", tool_id="mcp__alpha__write"))
+    assert not _resealed_mcp_reconnect(authority, replace(sealed, incarnation="other", owner="bob"))
+    assert not _resealed_mcp_reconnect(authority, replace(sealed, incarnation="other", endpoint_id="https://other.test/mcp"))
+    assert not _resealed_mcp_reconnect(replace(authority, inherited=True), replace(sealed, incarnation="other"))
+
+
+@pytest.mark.parametrize("change", ["endpoint", "path", "query", "discovery"])
 async def test_remote_identity_changes_invalidate_admission_and_exact_approval(manager, change):
     old = connect(manager)
     authority = grant("mcp__alpha__read")
     exact = approval(authority, "mcp__alpha__read", '{"resource":"one"}')
     assert exact.pending.backend_operation is not None
-    if change == "session":
-        new = connect(manager)
-    elif change == "discovery":
+    if change == "discovery":
         manager._tools["alpha"] = [{"name": "write"}]
     else:
         url = {"endpoint": "https://other.test/mcp", "path": "https://example.test/other",
@@ -100,8 +133,6 @@ async def test_remote_identity_changes_invalidate_admission_and_exact_approval(m
         _, result = await dispatch(authority, "mcp__alpha__read", '{"resource":"one"}', **extra)
         assert result["failure_kind"] == "resource_identity_denied"
     old.call_tool.assert_not_awaited()
-    if change == "session":
-        new.call_tool.assert_not_awaited()
     assert not exact._claimed
 
 

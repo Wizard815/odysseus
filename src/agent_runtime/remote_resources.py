@@ -103,9 +103,27 @@ def api_arguments(content):
     return args
 
 
-def resolve_backend(tool, *, context=None, admission=False, content="", owner=None):
-    from src.tool_execution import get_active_execution_bridge, get_mcp_manager, _MCP_TOOL_MAP
+def mcp_dispatch_name(tool):
+    """Map a dispatch spelling to its existing MCP route, if applicable."""
+    from src.tool_execution import _MCP_TOOL_MAP
     from src.tool_security import BUILTIN_EMAIL_TOOLS
+
+    if tool.startswith("mcp__"):
+        return tool
+    if tool in BUILTIN_EMAIL_TOOLS:
+        return "mcp__email__" + tool
+    if tool in _MCP_TOOL_MAP and tool not in {"read_file", "write_file", "generate_image"}:
+        server, name = _MCP_TOOL_MAP[tool]
+        return f"mcp__{server}__{name}"
+    return None
+
+
+def resolve_backend(tool, *, context=None, admission=False, content="", owner=None):
+    from src.tool_execution import get_active_execution_bridge, get_mcp_manager
+    from src.tool_security import BUILTIN_EMAIL_TOOLS
+
+    if tool == "read_file" and "odysseus://attachment/" in content:
+        return NativeBackendResource(tool)
     bridge = get_active_execution_bridge()
     if bridge is not None and tool in bridge.supported_tools:
         return bridge.resource_identity(tool)
@@ -123,21 +141,15 @@ def resolve_backend(tool, *, context=None, admission=False, content="", owner=No
         if len(rows) != 1:
             raise ResourceIdentityError("Integration alias is missing or ambiguous")
         return integration_resource(rows[0])
-    qualified = tool
-    required = tool.startswith("mcp__") or tool in BUILTIN_EMAIL_TOOLS
-    if tool in BUILTIN_EMAIL_TOOLS:
-        qualified = "mcp__email__" + tool
-    elif tool in _MCP_TOOL_MAP and tool not in {"read_file", "write_file", "generate_image"}:
-        server, name = _MCP_TOOL_MAP[tool]
-        qualified = f"mcp__{server}__{name}"
-    if qualified.startswith("mcp__"):
+    qualified = mcp_dispatch_name(tool)
+    if qualified is not None:
         manager = get_mcp_manager()
         identity = manager.resource_identity(qualified) if manager is not None else None
         if isinstance(identity, ExternalResource):
             if identity.owner and owner != identity.owner:
                 raise ResourceIdentityError("MCP backend belongs to another owner")
             return identity
-        if required:
+        if tool.startswith("mcp__") or tool in BUILTIN_EMAIL_TOOLS:
             raise ResourceIdentityError("MCP backend/tool identity is unresolved")
     if tool == "host_shell":
         raise ResourceIdentityError("Host-shell backend identity is unresolved")
@@ -191,6 +203,27 @@ class BoundBackendOperation:
             raise ResourceIdentityError("Backend resource identity changed")
 
 
+def _resealed_mcp_reconnect(authority, current):
+    """Fork: accept an MCP resource whose only change is a new connection.
+
+    A reconnect gives the server a new connection incarnation, so every call
+    after it failed with "outside sealed request scope" for the rest of the
+    turn. The request still sealed this exact tool on this exact configured
+    endpoint for this owner; only a fresh session was opened to it. Anything
+    else (another endpoint, tool, server or owner, or an inherited/delegated
+    authority) still fails closed.
+    """
+    if authority.inherited or not isinstance(current, ExternalResource) or current.namespace != "mcp":
+        return False
+    for sealed in authority.backend_resources:
+        if (isinstance(sealed, ExternalResource) and sealed.namespace == "mcp"
+                and (sealed.endpoint_id, sealed.server_id, sealed.tool_id, sealed.owner)
+                == (current.endpoint_id, current.server_id, current.tool_id, current.owner)
+                and sealed.incarnation != current.incarnation):
+            return True
+    return False
+
+
 def bind_backend_for_operation(authority, operation, *, context=None, approved=None, exact_admission=False):
     current = resolve_backend(operation.transport_tool, context=context, content=operation.input, owner=authority.owner)
     native = NativeBackendResource(operation.transport_tool)
@@ -203,6 +236,9 @@ def bind_backend_for_operation(authority, operation, *, context=None, approved=N
         selected = approved.resource
     elif current in authority.backend_resources:
         selected = current
+    elif _resealed_mcp_reconnect(authority, current):
+        # Fork: the same configured MCP server reconnected during the turn.
+        selected = current
     elif native in authority.backend_resources:
         selected = native
     elif isinstance(current, NativeBackendResource) and not authority.inherited:
@@ -211,9 +247,20 @@ def bind_backend_for_operation(authority, operation, *, context=None, approved=N
         selected = current
     else:
         raise ResourceIdentityError("External backend is outside sealed request scope")
-    if isinstance(selected, ExternalResource) and selected not in authority.backend_resources:
+    if isinstance(selected, ExternalResource) and selected.namespace == "mcp":
+        from src.tool_utils import load_mcp_disabled_map
+
+        qualified = mcp_dispatch_name(operation.transport_tool)
+        if qualified is None:
+            raise ResourceIdentityError("MCP tool has no qualified identity")
+        _, server, name = qualified.split("__", 2)
+        if name in load_mcp_disabled_map().get(server, ()):
+            raise ResourceIdentityError("MCP tool is disabled by the current server policy")
+    if ((isinstance(selected, ExternalResource) or authority.inherited)
+            and selected not in authority.backend_resources
+            and not _resealed_mcp_reconnect(authority, selected)):
         if not (exact_admission and approved is not None and not authority.inherited):
-            raise ResourceIdentityError("External backend exceeds parent/request scope")
+            raise ResourceIdentityError("Backend exceeds parent/request scope")
     bound = BoundBackendOperation(selected, authority.request_id, authority.owner, authority.session_id,
                                   operation.transport_tool, operation.input)
     bound.validate(context)

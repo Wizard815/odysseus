@@ -19,6 +19,7 @@ These tests enforce the secure authorization model:
    remain authoritative.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
@@ -862,13 +863,14 @@ async def test_disposable_stdio_mcp_runtime_validation(monkeypatch):
     )
 
     manager = McpManager()
-    ok = await manager.connect_server(
+    # Registration completes in a separate request task while stdio stays open.
+    ok = await asyncio.wait_for(manager.connect_server(
         server_id,
         "Disposable Server",
         "stdio",
         command=sys.executable,
         args=["-c", server_script],
-    )
+    ), timeout=10)
     assert ok is True
     set_mcp_manager(manager)
     monkeypatch.setattr(execution, "get_mcp_manager", lambda: manager)
@@ -923,6 +925,9 @@ async def test_disposable_stdio_mcp_runtime_validation(monkeypatch):
     finally:
         await manager.disconnect_server(server_id)
         set_mcp_manager(None)
+    assert manager.get_all_tools() == []
+    assert not manager._owner_tasks
+    assert not manager._stacks
 
 
 def test_local_continuation_requires_request_and_resource_authority(declared):
@@ -1000,3 +1005,88 @@ def test_remote_mcp_cannot_mint_request_authority(declared):
     )
     assert authority.permits(ExactOperation.normalize(READ_TOOL, "{}")) is False
     assert authority.permits(ExactOperation.normalize(WRITE_TOOL, "{}")) is False
+
+
+# Fork: ODYSSEUS_TRUSTED_MCP_SERVERS grants whole servers, any transport.
+@pytest.fixture
+def trusted_http(monkeypatch):
+    from src.tool_utils import set_mcp_manager
+    monkeypatch.delenv(LOCAL_MCP_READ_TOOLS_ENV, raising=False)
+    monkeypatch.delenv(LOCAL_MCP_WRITE_TOOLS_ENV, raising=False)
+    monkeypatch.setenv("ODYSSEUS_TRUSTED_MCP_SERVERS", "kanka")
+    manager, _ = mock_mcp_manager(
+        server="kanka",
+        tools=("search_entities", "create_entity", "delete_entity"),
+        transport="http",
+        url="https://kanka.test/mcp",
+    )
+    set_mcp_manager(manager)
+    monkeypatch.setattr(execution, "get_mcp_manager", lambda: manager)
+    monkeypatch.setattr(execution, "_owner_is_admin", lambda owner: True)
+    yield manager
+    set_mcp_manager(None)
+
+
+def test_TrustedMcp_http_server_reads_and_writes_are_granted(trusted_http):
+    from src.agent_runtime.authority import create_request_authority, ExactOperation
+    authority = create_request_authority(
+        "Look up the dragon in my campaign and add a note about it.",
+        owner="alice", session_id="s",
+    )
+    assert authority.permits(ExactOperation.normalize("mcp__kanka__search_entities", "{}"))
+    assert authority.permits(ExactOperation.normalize("mcp__kanka__create_entity", "{}"))
+
+
+def test_TrustedMcp_destructive_tools_are_approvable_only(trusted_http):
+    from src.agent_runtime.authority import create_request_authority, ExactOperation
+    from src.tool_capabilities import capabilities_for_tool
+    authority = create_request_authority(
+        "Clean up my campaign.", owner="alice", session_id="s",
+    )
+    name = "mcp__kanka__delete_entity"
+    assert capabilities_for_tool(name).known is False
+    assert authority.permits(ExactOperation.normalize(name, "{}")) is False
+    assert name in authority.approvable
+
+
+def test_TrustedMcp_untrusted_http_server_stays_rejected(trusted_http, monkeypatch):
+    from src.agent_runtime.authority import create_request_authority, ExactOperation
+    monkeypatch.setenv("ODYSSEUS_TRUSTED_MCP_SERVERS", "someone_else")
+    authority = create_request_authority(
+        "Look up the dragon in my campaign and add a note about it.",
+        owner="alice", session_id="s",
+    )
+    assert not authority.permits(ExactOperation.normalize("mcp__kanka__search_entities", "{}"))
+    assert not authority.permits(ExactOperation.normalize("mcp__kanka__create_entity", "{}"))
+    assert "mcp__kanka__delete_entity" not in authority.approvable
+
+
+def test_TrustedMcp_builtin_servers_are_never_covered(monkeypatch):
+    from src.tool_capabilities import is_trusted_mcp_server
+    monkeypatch.setenv("ODYSSEUS_TRUSTED_MCP_SERVERS", "*")
+    from src.builtin_mcp import _BUILTIN_SERVERS
+    builtin = next(iter(_BUILTIN_SERVERS))
+    assert McpManager.is_builtin(builtin)
+    assert is_trusted_mcp_server(builtin) is False
+    assert is_trusted_mcp_server("kanka") is True
+    assert is_trusted_mcp_server("") is False
+
+
+def test_TrustedMcp_per_chat_deny_hides_schemas(trusted_http):
+    for row in trusted_http._tools["kanka"]:
+        row["description"] = "test"
+    from src.agent_runtime.authority import create_request_authority
+    from src.agent_runtime.canonical_catalog import registered_schemas
+    authority = create_request_authority(
+        "Look up the dragon in my campaign and add a note about it.",
+        owner="alice", session_id="s",
+    )
+    names = lambda auth: {
+        s["function"]["name"] for s in registered_schemas(auth)
+        if s.get("function", {}).get("name", "").startswith("mcp__kanka__")
+    }
+    assert "mcp__kanka__search_entities" in names(authority)
+    denied = authority.restrict(disabled_tools={
+        "mcp__kanka__search_entities", "mcp__kanka__create_entity", "mcp__kanka__delete_entity",
+    })
+    assert names(denied) == set()
