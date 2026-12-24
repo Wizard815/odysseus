@@ -11,8 +11,8 @@ Fork of odysseus-dev/odysseus: a self-hosted AI workspace (chat, agents, MCP too
 - PR 2 was merged into `dev` on 2026-12-24 (`4168bd66`). It brings 99 upstream commits, including Harness V2, which replaces the agent loop.
 - **Do not deploy `dev` yet.** The last commit with the old, proven agent loop is `730382e6c`. Deploy or go back to that until the retest below passes.
 - `handoff` has the same code as `dev`.
-
-Why: the first real test (2026-12-21) found the per-chat Connectors toggle not enforced, third-party MCP tools hidden from the model, and tools dead for the rest of a turn after an MCP reconnect. `df16a320c` fixes all three, but nobody has run it on a live instance yet.
+- Why: the first real test (2026-12-21) found the per-chat Connectors toggle not enforced, third-party MCP tools hidden from the model, and tools dead for the rest of a turn after an MCP reconnect. `df16a320c` fixes them and passed on a test copy, with one fault left: **a server that reconnects after it has already answered in the same turn fails on its next call.** It has not run in production.
+- The fork uses MCP SDK v2 (`mcp>=2`) and upstream pins `mcp<2`. That is about 430 changed lines in `mcp_manager.py`, four rewritten built-in MCP servers, and most of the conflicts at each sync.
 
 ## Next tasks, in order
 
@@ -22,9 +22,10 @@ Why: the first real test (2026-12-21) found the per-chat Connectors toggle not e
    - Call a tool on an HTTP MCP server.
    - Restart an MCP server in the middle of a turn. Later calls in that turn must work.
    - Delete, remove and similar tools must ask for approval on every call.
-2. If all pass, deploy it. If something fails, fix it on a new branch. Reverting the merge is possible (`git revert -m 1 4168bd66`) but makes the next upstream sync harder.
-3. Expect many more "Allow this exact operation?" prompts, even for read-only tools. Ask the owner whether that is acceptable.
-4. Upstream's new `/api/argos` connection panel reports `configured: false`. Not set up yet.
+2. **Try going back to upstream's v1 MCP layer** on a new branch off `dev` (not started). Keep only small patches on top: HTTP headers (several MCP servers log in with them), the per-chat toggle, trusted servers, the call timeout, the stream-crash guard and the `manage_mcp` hint. Run the same MCP tests against production, plain upstream (`dd598be`), `df16a32` and the new branch, and pick the best with the owner.
+3. Deploy only the version that wins. Reverting the merge is possible (`git revert -m 1 4168bd66`) but makes the next upstream sync harder.
+4. Expect many more "Allow this exact operation?" prompts, even for read-only tools. Ask the owner whether that is acceptable.
+5. Upstream's new `/api/argos` connection panel reports `configured: false`. Not set up yet.
 
 ## Where the fixes live
 
@@ -46,4 +47,4 @@ Why: the first real test (2026-12-21) found the per-chat Connectors toggle not e
 ## The live setup
 
 - Do not deploy, restart or change live settings without the owner's OK. Tag the running image first, so there is a way back.
-- The full notes with live paths are on the homelab NAS share, in `HomeLab/rocm` (start at `README.md`) and `HomeLab/handoff` (start at `START-HERE.md`). They are not here because they hold private details.
+- The full notes with live paths are on the homelab NAS share, in `HomeLab/rocm` (start at `README.md`) and `HomeLab/handoff` (start at `START-HERE.md`, then `threads/odysseus-mcp-cleanup.md`). They are not here because they hold private details.
