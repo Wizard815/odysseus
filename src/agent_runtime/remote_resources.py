@@ -224,6 +224,31 @@ def _resealed_mcp_reconnect(authority, current):
     return False
 
 
+def backend_is_sealed(authority, current):
+    """Fork: whether the request sealed this backend, allowing for a reconnect."""
+    return current in authority.backend_resources or _resealed_mcp_reconnect(authority, current)
+
+
+def sealed_mcp_offline(authority, tool):
+    """Fork: the MCP server id behind a sealed tool whose server is down, or None.
+
+    A server that is still restarting has no live identity to compare. The
+    request keeps its tools; the identity is compared with the seal once the
+    server is back, before anything is dispatched to it.
+    """
+    from src.tool_execution import get_mcp_manager
+
+    qualified = mcp_dispatch_name(tool)
+    manager = get_mcp_manager()
+    if (qualified is None or manager is None or authority.inherited
+            or not any(isinstance(r, ExternalResource) and r.namespace == "mcp" and r.tool_id == qualified
+                       for r in authority.backend_resources)
+            or manager.resource_identity(qualified) is not None
+            or not manager.is_offline(qualified)):
+        return None
+    return qualified.split("__", 2)[1]
+
+
 def bind_backend_for_operation(authority, operation, *, context=None, approved=None, exact_admission=False):
     current = resolve_backend(operation.transport_tool, context=context, content=operation.input, owner=authority.owner)
     native = NativeBackendResource(operation.transport_tool)

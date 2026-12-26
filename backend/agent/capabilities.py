@@ -582,7 +582,8 @@ def filter_schemas(schemas, authority, *, approval_supported=True):
     """Last presentation seam for non-contract and engine fallback inventories."""
     from src.agent_runtime.authority import ExactOperation
     from src.agent_runtime.execution_policy import active_binding
-    from src.agent_runtime.remote_resources import mcp_dispatch_name, resolve_backend
+    from src.agent_runtime.remote_resources import (
+        backend_is_sealed, mcp_dispatch_name, resolve_backend, sealed_mcp_offline)
     from src.agent_runtime.resource_binding import NATIVE_FILESYSTEM_TOOLS
     from src.agent_runtime.resources import ExternalResource, ResourceIdentityError
     from src.tool_security import BUILTIN_EMAIL_TOOLS, is_public_blocked_tool, owner_is_admin_or_single_user
@@ -633,9 +634,13 @@ def filter_schemas(schemas, authority, *, approval_supported=True):
             try:
                 backend = resolve_backend(name, owner=authority.owner)
             except ResourceIdentityError:
-                continue
-            if backend not in authority.backend_resources:
-                continue
+                # Fork: a server that is down keeps its tools for the turn, so
+                # the next call can bring it back.
+                if sealed_mcp_offline(authority, name) is None:
+                    continue
+            else:
+                if not backend_is_sealed(authority, backend):
+                    continue
         if (operation.tool in NATIVE_FILESYSTEM_TOOLS and not workspace_bound
                 and not any(isinstance(resource, ExternalResource) and resource.tool_id == name
                             for resource in authority.backend_resources)

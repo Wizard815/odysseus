@@ -1831,6 +1831,17 @@ async def execute_tool_block(
                 "failure_kind": "resource_identity_denied",
             }
         active_document_id = editor_revision.resource.record_id
+    if valid and hook is None and (admitted or authority.permits_approval(operation)):
+        # Fork: a sealed MCP server that went down gets one reconnect per call.
+        # The binding below still checks its identity against the seal.
+        from src.agent_runtime.remote_resources import sealed_mcp_offline
+
+        offline = sealed_mcp_offline(authority, operation.transport_tool)
+        if offline is not None and not await get_mcp_manager().reconnect_server(offline):
+            return f"{operation.transport_tool}: UNAVAILABLE", {
+                "error": f"MCP server '{offline}' is not reachable right now. It may be restarting.",
+                "exit_code": 1,
+            }
     if not admitted and valid and exact_approval is None and hook is None:
         from backend.agent.capabilities import approval_eligible
         from src.turn_contract import active_turn_contract

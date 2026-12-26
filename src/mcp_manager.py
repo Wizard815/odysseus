@@ -218,10 +218,9 @@ class McpManager:
         self._sessions: Dict[str, Any] = {}
         # server_id -> exit stack (for cleanup)
         self._stacks: Dict[str, Any] = {}
-        # server_id -> background connect task (HTTP transport / OAuth)
-        self._connect_tasks: Dict[str, Any] = {}
-        # Stdio owners keep their AsyncExitStack in the task that
-        # entered it. AnyIO cancel scopes must be exited by that same task.
+        # Every connection keeps its AsyncExitStack in the task that entered
+        # it. AnyIO cancel scopes must be exited by that same task: closing one
+        # from a chat turn cancels the turn instead.
         self._owner_shutdown_events: Dict[str, asyncio.Event] = {}
         self._owner_tasks: Dict[str, asyncio.Task] = {}
         # Tracking updates to tools/connections for RAG indexing / prompt cache
@@ -275,6 +274,8 @@ class McpManager:
         if transport == "stdio" and server_id in self._owner_tasks:
             owner = self._owner_tasks[server_id]
             return not owner.done() and self.get_server_status(server_id).get("status") == "connected"
+        if server_id in self._owner_tasks:
+            await self.disconnect_server(server_id)
         try:
             from src.agent_runtime.remote_resources import endpoint_identity, configuration_incarnation
             self._resource_endpoints[server_id] = (
@@ -292,7 +293,8 @@ class McpManager:
                     describe_env_identity=describe_env_identity,
                 )
             elif transport == "sse":
-                res = await self._connect_sse(server_id, name, url, headers=headers)
+                res = await self._start_owned(
+                    server_id, lambda: self._connect_sse(server_id, name, url, headers=headers))
             elif transport == "http":
                 res = await self._start_http_connect(server_id, name, url, headers=headers)
             else:
@@ -309,16 +311,31 @@ class McpManager:
             return False
 
     async def _start_stdio(self, server_id, name, command, args, env, *, describe_env_identity=True):
+        return await self._start_owned(server_id, lambda: self._connect_stdio(
+            server_id, name, command, args, env,
+            describe_env_identity=describe_env_identity,
+        ))
+
+    def _own_connection(self, server_id, connect):
+        """Run connect() in a task that then holds and later closes the connection.
+
+        Returns a future with the connect result. It is cancelled if the
+        connection is dropped before connect() finished.
+        """
         ready = asyncio.get_running_loop().create_future()
 
         async def own_connection():
             connected = False
             try:
-                connected = await self._connect_stdio(
-                    server_id, name, command, args, env,
-                    describe_env_identity=describe_env_identity,
-                )
-            except Exception as exc:
+                connected = await connect()
+            except asyncio.CancelledError:
+                # A transport that fails during setup cancels its host task
+                # through its own AnyIO scope. Only a real cancel propagates.
+                if asyncio.current_task().cancelling():
+                    raise
+                if not ready.done():
+                    ready.set_exception(ConnectionError("The MCP server could not be reached"))
+            except (Exception, BaseExceptionGroup) as exc:
                 if not ready.done():
                     ready.set_exception(exc)
             else:
@@ -333,6 +350,10 @@ class McpManager:
         owner = asyncio.create_task(own_connection())
         owner.add_done_callback(lambda _: ready.cancel())
         self._owner_tasks[server_id] = owner
+        return ready
+
+    async def _start_owned(self, server_id, connect):
+        ready = self._own_connection(server_id, connect)
         try:
             return await ready
         except asyncio.CancelledError:
@@ -495,14 +516,16 @@ class McpManager:
         """Begin a Streamable HTTP connect in the background. Returns within
         `wait` seconds: True if it connected (cached-token path), otherwise the
         flow is awaiting browser authorization and status becomes 'needs_auth'."""
-        import asyncio
         self._connections[server_id] = {"status": "connecting", "name": name, "transport": "http"}
-        task = asyncio.create_task(self._connect_http(server_id, name, url, headers=headers))
-        self._connect_tasks[server_id] = task
-        done, _ = await asyncio.wait({task}, timeout=wait)
-        if task in done:
+        ready = self._own_connection(
+            server_id, lambda: self._connect_http(server_id, name, url, headers=headers))
+        done, _ = await asyncio.wait({ready}, timeout=wait)
+        if ready in done:
+            if ready.cancelled():
+                # Disconnected while the connect was still in flight.
+                return False
             try:
-                return task.result()
+                return ready.result()
             except BaseExceptionGroup as e:
                 # See the matching handler in _connect_http — belt-and-suspenders
                 # in case a future change makes _connect_http's own try/except
@@ -621,20 +644,17 @@ class McpManager:
 
     async def disconnect_server(self, server_id: str):
         """Disconnect from an MCP server."""
-        # Cancel any in-flight HTTP/OAuth background connect so it stops
-        # publishing status for a server that may be getting deleted.
-        task = self._connect_tasks.pop(server_id, None)
-        if task is not None and not task.done():
-            task.cancel()
         try:
             from src.mcp_oauth import clear_auth_url
             clear_auth_url(server_id)
         except Exception:
             pass
 
-        # Stdio transports are entered by a long-lived owner task.
+        # Transports are entered by a long-lived owner task.
         # Signal it and let that task close the stack; closing it here would
         # violate AnyIO cancel-scope task affinity and leak subprocesses.
+        # A connect still in flight (HTTP/OAuth) is cancelled instead, so it
+        # stops publishing status for a server that may be getting deleted.
         owner_event = self._owner_shutdown_events.get(server_id)
         owner_task = self._owner_tasks.get(server_id)
         if owner_task is not None:
@@ -647,7 +667,7 @@ class McpManager:
                     await owner_task
                 except asyncio.CancelledError:
                     pass
-                except Exception as e:
+                except (Exception, BaseExceptionGroup) as e:
                     logger.warning(f"Error closing MCP server {server_id}: {e}")
             self._owner_shutdown_events.pop(server_id, None)
             self._owner_tasks.pop(server_id, None)
@@ -667,7 +687,7 @@ class McpManager:
         logger.info(f"MCP server disconnected: {server_id}")
 
     async def hold_owned_connection(self, server_id: str):
-        """Keep a stdio connection owner alive until it is disconnected.
+        """Keep a connection owner alive until it is disconnected.
 
         The caller must be the task that entered the transport's
         ``AsyncExitStack``. On shutdown this task closes the stack in its
@@ -847,10 +867,7 @@ class McpManager:
             # noticed and manually reconnected. Give it one real attempt
             # first, same as the dead-connection path does.
             logger.warning(f"MCP server {server_id} has no session, attempting connect before failing: {qualified_name}")
-            connected = (
-                await self._reconnect_builtin(server_id) if self.is_builtin(server_id)
-                else await self._reconnect_any(server_id)
-            )
+            connected = await self.reconnect_server(server_id)
             session = self._sessions.get(server_id) if connected else None
             if not session:
                 return {"error": f"MCP server not connected: {server_id}", "exit_code": 1}
@@ -1015,6 +1032,22 @@ class McpManager:
             f"Invalid arguments for '{tool_name}' -- {'; '.join(problems)}. "
             f"This tool accepts: {', '.join(sorted(props))}."
         )
+
+    def is_offline(self, qualified_name: str) -> bool:
+        """Whether this tool's server lost its connection but may still be used.
+
+        A server or tool the user switched off does not count as offline.
+        """
+        _, server_id, tool_name = qualified_name.split("__", 2)
+        return (server_id not in self._sessions
+                and self.get_server_status(server_id).get("status") in {"error", "disconnected", "timeout"}
+                and self._dispatch_block_reason(server_id, tool_name, qualified_name) is None)
+
+    async def reconnect_server(self, server_id: str) -> bool:
+        """Tear down and reconnect one server, built-in or user-configured."""
+        if self.is_builtin(server_id):
+            return await self._reconnect_builtin(server_id)
+        return await self._reconnect_any(server_id)
 
     async def _reconnect_any(self, server_id: str) -> bool:
         """Tear down and reconnect ANY configured MCP server (stdio/SSE/HTTP),
