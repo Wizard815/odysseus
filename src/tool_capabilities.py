@@ -1288,7 +1288,10 @@ def _is_authorized_local_mcp_continuation(
                 return False
         except (ValueError, TypeError):
             return False
-        if resource_id not in authority.backend_resources:
+        # Fork: a server that reconnected during the turn is still the one
+        # the request sealed.
+        from src.agent_runtime.remote_resources import backend_is_sealed
+        if not backend_is_sealed(authority, resource_id):
             return False
 
     sources = list(external_sources or ())
