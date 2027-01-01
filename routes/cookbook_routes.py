@@ -215,8 +215,11 @@ def _register_ajax_router(cmd: str, remote: str | None) -> str:
 
 def _ajax_router_alive(url: str, adapter: str) -> bool:
     """True when `url` answers as a router that has `adapter` loaded."""
+    from src.spec_router import router_headers
+
     try:
-        with urllib.request.urlopen(f"{url}/health", timeout=3) as res:
+        request = urllib.request.Request(f"{url}/health", headers=router_headers(url))
+        with urllib.request.urlopen(request, timeout=3) as res:
             data = json.loads(res.read())
         return data.get("status") == "ready" and adapter in (data.get("adapters") or {})
     except (OSError, ValueError, AttributeError):

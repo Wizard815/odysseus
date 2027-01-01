@@ -21,6 +21,7 @@ import math
 import os
 import time
 import asyncio
+import urllib.parse
 import urllib.request
 import urllib.error
 from contextvars import ContextVar
@@ -117,6 +118,31 @@ def router_url() -> str:
         from src.settings import get_setting
         url = str(get_setting("ajax_router_url", "") or "")
     return url.strip().rstrip("/")
+
+
+def router_headers(url: str) -> Dict[str, str]:
+    """Request headers for the router.
+
+    A router served behind a registered model endpoint (same scheme, host and port, such as a model proxy) gets
+    that endpoint's own credentials. Any other router gets none, as before.
+    """
+    headers = {"content-type": "application/json"}
+    try:
+        from core.database import ModelEndpoint, SessionLocal
+        from src.endpoint_resolver import build_headers, resolve_endpoint_runtime
+
+        want = urllib.parse.urlsplit(url)[:2]
+        with SessionLocal() as db:
+            # Shared endpoints only: one user's private key is never used for another user's request.
+            rows = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled.is_(True), ModelEndpoint.owner.is_(None))
+            for ep in rows.all():
+                if want[1] and urllib.parse.urlsplit(str(ep.base_url or ""))[:2] == want:
+                    base, key = resolve_endpoint_runtime(ep)
+                    headers.update(build_headers(key, base))
+                    break
+    except Exception as exc:  # the router is optional: go on without credentials
+        logger.warning("No router credentials (%s)", type(exc).__name__)
+    return headers
 
 
 def _shortened(text: str, head: int = 1500, tail: int = 400) -> str:
@@ -233,7 +259,7 @@ def spec_route_tools(
             "questions": {"tool": {"type": "choice", "instructions": _INSTRUCTIONS, "criteria": criteria}},
         }
         http = urllib.request.Request(
-            url + "/v1/systemone", data=json.dumps(req).encode(), headers={"content-type": "application/json"}
+            url + "/v1/systemone", data=json.dumps(req).encode(), headers=router_headers(url)
         )
         timeout = float(os.getenv("ODYSSEUS_SPEC_ROUTER_TIMEOUT", "3.0"))
         deadline = time.time() + timeout
@@ -357,7 +383,7 @@ async def spec_route_tools_async(
                     resp = await client.post(
                         url + "/v1/systemone",
                         json=req,
-                        headers={"content-type": "application/json"},
+                        headers=router_headers(url),
                         timeout=remaining,
                     )
                     if resp.status_code == 529:
@@ -487,7 +513,7 @@ def route_thinking(user_message: str) -> Optional[Dict[str, Any]]:
     try:
         timeout = float(os.getenv("ODYSSEUS_SPEC_ROUTER_TIMEOUT", "3.0"))
         http = urllib.request.Request(url + "/v1/systemone", data=json.dumps(req).encode(),
-                                      headers={"content-type": "application/json"})
+                                      headers=router_headers(url))
         ans = json.load(urllib.request.urlopen(http, timeout=timeout))["answers"]["thinking"]
         probs = ans.get("probabilities") or {}
         # kind5: think = any of the four reasoning kinds (trained adapter thinkclass5); binary: P(think).
@@ -533,7 +559,7 @@ async def route_thinking_async(user_message: str) -> Optional[Dict[str, Any]]:
             resp = await client.post(
                 url + "/v1/systemone",
                 json=req,
-                headers={"content-type": "application/json"},
+                headers=router_headers(url),
                 timeout=timeout,
             )
             resp.raise_for_status()
