@@ -1090,3 +1090,14 @@ def test_TrustedMcp_per_chat_deny_hides_schemas(trusted_http):
         "mcp__kanka__search_entities", "mcp__kanka__create_entity", "mcp__kanka__delete_entity",
     })
     assert names(denied) == set()
+
+
+def test_TrustedMcp_destructive_name_is_found_anywhere_in_the_name():
+    from src.tool_capabilities import mcp_tool_row_is_destructive
+    for name in ("delete_entity", "entity_delete", "deleteEntity", "entityDelete", "kanka_delete_entity",
+                 "kanka-delete-entity", "DELETE_ALL", "wipe_all", "run_command", "exec", "shell_exec",
+                 "drop_table", "kill_process", "removeMember"):
+        assert mcp_tool_row_is_destructive({"name": name}), name
+    for name in ("search_entities", "create_entity", "update_entity", "list_dropdowns", "undeleted_count",
+                 "get_executive_summary", "backdrop_get", "recommend", "shellfish_list"):
+        assert not mcp_tool_row_is_destructive({"name": name}), name

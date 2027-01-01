@@ -542,7 +542,12 @@ def _local_mcp_tools(variable: str) -> frozenset[str]:
 # covered. Unlike the per-tool variables, HTTP and SSE servers qualify.
 TRUSTED_MCP_SERVERS_ENV = "ODYSSEUS_TRUSTED_MCP_SERVERS"
 
-_DESTRUCTIVE_MCP_NAME = re.compile(r"^(?:delete|remove|erase|destroy|drop|purge)(?:_|$)", re.I)
+# The verb counts wherever it stands as a word in the name (entity_delete, deleteEntity, kanka-delete-entity,
+# run_command), not only at the start: servers name their tools noun first as often as verb first.
+_DESTRUCTIVE_MCP_NAME = re.compile(
+    r"^(?:.*[_\-.]|.*[a-z0-9](?=[A-Z]))?"
+    r"(?i:delete|remove|erase|destroy|drop|purge|wipe|truncate|kill|terminate|exec|execute|shell|command)"
+    r"(?:[_\-.]|$|(?=[A-Z0-9]))")
 
 
 def trusted_mcp_servers() -> frozenset[str]:
