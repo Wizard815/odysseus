@@ -722,3 +722,72 @@ def test_stream_agent_loop_keeps_request_authority_wrapper():
     assert hasattr(agent_loop.stream_agent_loop, "__wrapped__")
     assert not hasattr(agent_loop._session_mcp_disabled_tool_names, "__wrapped__")
     assert "session_mcp_disabled_server_ids" in inspect.signature(agent_loop.stream_agent_loop).parameters
+
+
+def test_unknown_agent_search_fallback_respects_explicit_web_search_denial():
+    """Switching web search off (allow_web_search=false) must not be overridden
+    by the unknown-capability agent fallback."""
+    source = _CHAT_ROUTES.read_text(encoding="utf-8")
+    idx = source.index("_unknown_agent_search_fallback(chat_mode, _turn_capabilities, message)")
+    guard_window = source[max(0, idx - 120):idx]
+    assert "not is_web_search_explicitly_denied(allow_web_search)" in guard_window
+
+
+def test_short_correction_keeps_browser_during_booking_flow():
+    session = type("Session", (), {"history": [
+        {"role": "user", "content": "now time to use browser to book"},
+        {"role": "assistant", "content": "Sure."},
+    ]})()
+
+    assert _is_contextual_browser_followup("sorry ENTERPISE", session)
+    assert _is_contextual_browser_followup("book with europcar", session)
+    assert not _is_contextual_browser_followup("Show my notes.", session)
+
+
+def test_terse_document_followup_is_not_browser_intent_from_trace_only():
+    session = type("Session", (), {"history": [
+        {"role": "user", "content": "Write a long campaign script for a data-removal service."},
+        {"role": "assistant", "content": "Here is the script.",
+         "metadata": {"tool_schema_names": ["ask_user", "private_browser", "web_search"]}},
+        {"role": "user", "content": "is this accurate ?"},
+    ]})()
+
+    assert not _is_contextual_browser_followup(
+        "refine for more accurate script", session,
+    )
+
+
+def test_recent_browser_request_warmth_survives_short_corrections():
+    from routes.chat_routes import _has_recent_private_browser_request
+
+    session = type("Session", (), {"history": [
+        {"role": "user", "content": "now time to use browser to book"},
+        {"role": "assistant", "content": "Open the site."},
+        {"role": "user", "content": "sorry ENTERPISE"},
+    ]})()
+    assistant_only = type("Session", (), {"history": [
+        {"role": "assistant", "content": "Rental invoice found."},
+    ]})()
+
+    assert _has_recent_private_browser_request(session)
+    assert not _has_recent_private_browser_request(assistant_only)
+
+
+def test_unknown_agent_lookup_keeps_web_search_available():
+    from routes.chat_routes import _unknown_agent_search_fallback
+
+    assert _unknown_agent_search_fallback(
+        "agent", frozenset({"unknown"}), "open bci printables"
+    )
+    assert not _unknown_agent_search_fallback(
+        "agent", frozenset({"unknown"}), "do not search, answer from memory"
+    )
+    assert not _unknown_agent_search_fallback(
+        "agent", frozenset({"unknown"}), "no tools, just say hello"
+    )
+    assert not _unknown_agent_search_fallback(
+        "chat", frozenset({"unknown"}), "open bci printables"
+    )
+    assert not _unknown_agent_search_fallback(
+        "agent", frozenset({"notes"}), "open bci printables"
+    )

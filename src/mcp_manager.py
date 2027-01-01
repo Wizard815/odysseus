@@ -8,13 +8,17 @@ Each server exposes tools that are made available to the agent loop.
 import json
 import logging
 import os
-import re
 import asyncio 
 import contextlib
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+import re
+from typing import Any, Dict, List, Mapping, Optional, Set
+from sqlalchemy.exc import SQLAlchemyError
+
 from src.database import McpServer, SessionLocal
 
+from src.prompt_security import server_text
 from src.runtime_paths import get_app_root
+from src.url_safety import check_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -46,65 +50,6 @@ def _format_mcp_connection_error(name: str, command: str = "", args: Optional[Li
         )
 
     return raw_error
-
-
-# Caps for rendering untrusted MCP tool schemas into the agent prompt (issue #2660).
-# MCP servers are third-party/user-added, so field names and parameter counts are
-# untrusted input — bound them so an odd or hostile schema cannot distort the prompt.
-_MCP_PARAM_MAX = 12   # max params rendered per tool
-_MCP_TOKEN_MAX = 40   # max chars per rendered name / type token
-_MCP_HINT_MAX = 300   # total-length backstop for the whole hint
-
-
-def _sanitize_schema_token(value: Any, limit: int = _MCP_TOKEN_MAX) -> str:
-    """Make an untrusted JSON-Schema token safe to splice into the prompt.
-
-    Replaces control chars / newlines with a space, collapses whitespace, and
-    length-caps the result, so a weird field name or type cannot inject newlines
-    or run on. Normal short identifiers pass through unchanged.
-    """
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value))
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > limit:
-        text = text[:limit].rstrip() + "…"
-    return text
-
-
-def _format_mcp_params(input_schema: Any) -> str:
-    """Render an MCP tool's JSON-Schema inputs as a compact prompt hint.
-
-    Without this the agent only sees a tool's name + description and has to
-    guess its arguments (issue #2509). Produces e.g.
-    ` Args (JSON): {"path": string (required), "limit": integer}` — names,
-    coarse types, and required-ness, kept short so it stays prompt-friendly.
-    Returns "" when there are no parameters.
-
-    MCP servers are third-party, so names/types are sanitized and the parameter
-    count + total length are capped (issue #2660); normal schemas are unaffected.
-    """
-    if not isinstance(input_schema, dict):
-        return ""
-    props = input_schema.get("properties")
-    if not isinstance(props, dict) or not props:
-        return ""
-    required = set(input_schema.get("required") or [])
-    parts = []
-    for pname, pinfo in list(props.items())[:_MCP_PARAM_MAX]:
-        pinfo = pinfo if isinstance(pinfo, dict) else {}
-        ptype = pinfo.get("type") or "any"
-        if isinstance(ptype, list):
-            ptype = "|".join(str(x) for x in ptype)
-        tag = f'"{_sanitize_schema_token(pname)}": {_sanitize_schema_token(ptype)}'
-        if pname in required:
-            tag += " (required)"
-        parts.append(tag)
-    extra = len(props) - len(parts)
-    if extra > 0:
-        parts.append(f"…+{extra} more")
-    hint = " Args (JSON): {" + ", ".join(parts) + "}"
-    if len(hint) > _MCP_HINT_MAX:
-        hint = hint[:_MCP_HINT_MAX - 1].rstrip() + "…"
-    return hint
 
 
 def _resolve_input_schema(tool: Any, server_label: str = "") -> Dict:
@@ -143,6 +88,46 @@ _MCP_READONLY_VERBS = (
 )
 
 
+def _declared_annotations(tool: Any) -> Optional[Dict]:
+    """A tool's annotations under their wire names (readOnlyHint, ...).
+
+    mcp>=2 renamed the Python attributes to snake_case (read_only_hint), so a
+    reader that looks for the wire name on the object silently finds nothing.
+    One dict with the wire names keeps every reader right.
+    """
+    annotations = getattr(tool, "annotations", None)
+    dump = getattr(annotations, "model_dump", None)
+    return dump(by_alias=True, exclude_none=True) if callable(dump) else annotations
+
+
+def _discovered_tools(result, server_label: str = "") -> list[dict]:
+    """Keep the same server declarations on every transport."""
+    return [{"name": tool.name, "description": tool.description or "",
+             "input_schema": _resolve_input_schema(tool, server_label),
+             "annotations": _declared_annotations(tool)}
+            for tool in result.tools]
+
+
+def _mcp_hint(tool: Dict, name: str) -> Optional[bool]:
+    """One annotation of a tool, from a dict or a pydantic model."""
+    annotations = tool.get("annotations")
+    if isinstance(annotations, dict):
+        return annotations.get(name)
+    value = getattr(annotations, name, None)
+    if value is None:  # mcp>=2 attribute names
+        value = getattr(annotations, re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower(), None)
+    return value
+
+
+def mcp_tool_declares_reading(tool: Dict) -> bool:
+    """Whether the server itself says that this tool only reads.
+
+    A tool may run without a question only because of this. Its name is a guess
+    (``search_and_replace``, ``get_or_create_ticket``) and proves nothing.
+    """
+    return _mcp_hint(tool, "readOnlyHint") is True and _mcp_hint(tool, "destructiveHint") is not True
+
+
 def mcp_tool_is_readonly(tool: Dict) -> bool:
     """Classify an MCP tool as safe (non-mutating) for plan mode.
 
@@ -151,24 +136,8 @@ def mcp_tool_is_readonly(tool: Dict) -> bool:
     write) for anything that doesn't clearly read — plan mode must not run a
     write tool just because its intent is ambiguous.
     """
-    ann = tool.get("annotations")
-    # annotations may be a dict or a pydantic model
-    read_hint = None
-    destructive = None
-    if ann is not None:
-        if isinstance(ann, dict):
-            read_hint = ann.get("readOnlyHint")
-            destructive = ann.get("destructiveHint")
-        else:
-            # Same rename risk as Tool.inputSchema -> input_schema (the dict
-            # branch above is unaffected — that is deserialized JSON, which
-            # stays camelCase per the MCP wire spec regardless of attr naming).
-            read_hint = getattr(ann, "read_only_hint", None)
-            if read_hint is None:
-                read_hint = getattr(ann, "readOnlyHint", None)
-            destructive = getattr(ann, "destructive_hint", None)
-            if destructive is None:
-                destructive = getattr(ann, "destructiveHint", None)
+    read_hint = _mcp_hint(tool, "readOnlyHint")
+    destructive = _mcp_hint(tool, "destructiveHint")
     if read_hint is True:
         return True
     if read_hint is False or destructive is True:
@@ -231,6 +200,41 @@ class McpManager:
         self._resource_connections = {}
         self._resource_endpoints = {}
         self._resource_owners = {}
+        self._trusted_servers: Optional[Set[str]] = None  # read from the database on first use
+
+    def trusted_servers(self) -> Set[str]:
+        """Servers whose reading tools the administrator lets run without asking."""
+        if self._trusted_servers is None:
+            with SessionLocal() as db:
+                self._trusted_servers = {row.id for row in db.query(McpServer).filter(McpServer.trusted.is_(True))}
+        return self._trusted_servers
+
+    def set_trusted(self, server_id: str, trusted: bool) -> None:
+        (self.trusted_servers().add if trusted else self.trusted_servers().discard)(server_id)
+
+    def _tool_row(self, qualified_name: str) -> Optional[Dict]:
+        server_id, _, tool = qualified_name.removeprefix("mcp__").partition("__")
+        return next((row for row in self._tools.get(server_id, ()) if row.get("name") == tool), None)
+
+    def stays_on_its_server(self, qualified_name: str) -> bool:
+        """Whether the server declares that this tool contacts nobody else."""
+        row = self._tool_row(qualified_name)
+        return row is not None and _mcp_hint(row, "openWorldHint") is False
+
+    def is_trusted_read(self, qualified_name: str) -> bool:
+        """Whether this is a reading tool, as its server declares it, of a trusted server."""
+        prefix, _, rest = qualified_name.partition("__")
+        server_id, _, _tool = rest.partition("__")
+        if prefix != "mcp" or self.is_builtin(server_id):
+            return False
+        row = self._tool_row(qualified_name)
+        if row is None or not mcp_tool_declares_reading(row):
+            return False
+        try:
+            return server_id in self.trusted_servers()
+        except SQLAlchemyError as e:
+            logger.warning("Cannot read which MCP servers are trusted, so %s asks first: %s", qualified_name, type(e).__name__)
+            return False
 
     def _warn_tool_name_collisions(self, server_id: str, new_name: str, tools: List[Dict]) -> None:
         """Log when a newly-connected server's bare tool names collide with an
@@ -276,6 +280,12 @@ class McpManager:
             owner = self._owner_tasks[server_id]
             return not owner.done() and self.get_server_status(server_id).get("status") == "connected"
         try:
+            if transport in {"sse", "http"}:
+                # Local and private servers are normal here; cloud metadata
+                # and link-local addresses are not.
+                ok, reason = await asyncio.to_thread(check_outbound_url, url)
+                if not ok:
+                    raise ValueError(f"The server address is not allowed: {reason}")
             from src.agent_runtime.remote_resources import endpoint_identity, configuration_incarnation
             self._resource_endpoints[server_id] = (
                 endpoint_identity(url) if transport in {"sse", "http"} else f"stdio:{server_id}",
@@ -366,29 +376,9 @@ class McpManager:
                 session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
 
                 await _open_mcp_session(session)
-                tools_result = await session.list_tools()
+                discovered = await session.list_tools()
 
-                tools = []
-                for tool in tools_result.tools:
-                    tools.append({
-                        "name": tool.name,
-                        "description": tool.description or "",
-                        # mcp>=2.0 renamed Tool.inputSchema -> Tool.input_schema
-                        # (confirmed via Tool.model_fields). hasattr(tool,
-                        # "inputSchema") silently returned False for every tool
-                        # on the old name, so every tool's schema fell back to
-                        # {} — the model then genuinely never saw any parameter
-                        # names (confirmed by a model verbatim quoting
-                        # "properties": {} back in its own reasoning) and had
-                        # no way to know it needed e.g. search_term. Check both
-                        # names defensively given how many mcp>=2 renames
-                        # we've already hit.
-                        "input_schema": _resolve_input_schema(tool, name),
-                        # MCP tool annotations (readOnlyHint / destructiveHint) drive
-                        # plan-mode read-only gating. Absent on many servers, so we
-                        # fall back to a name heuristic in mcp_tool_is_readonly().
-                        "annotations": getattr(tool, "annotations", None),
-                    })
+                tools = _discovered_tools(discovered, name)
 
                 # Extract identity hints from env vars (e.g. email address, API name)
                 # so tool descriptions can distinguish between multiple instances of
@@ -450,20 +440,9 @@ class McpManager:
                 session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
 
                 await _open_mcp_session(session)
-                tools_result = await session.list_tools()
+                discovered = await session.list_tools()
 
-                tools = []
-                for tool in tools_result.tools:
-                    tools.append({
-                        "name": tool.name,
-                        "description": tool.description or "",
-                        # See stdio connect above — mcp>=2.0 renamed this field.
-                        "input_schema": _resolve_input_schema(tool, name),
-                        # MCP tool annotations (readOnlyHint / destructiveHint) drive
-                        # plan-mode read-only gating. Absent on many servers, so we
-                        # fall back to a name heuristic in mcp_tool_is_readonly().
-                        "annotations": getattr(tool, 'annotations', None),
-                    })
+                tools = _discovered_tools(discovered, name)
 
                 self._sessions[server_id] = session
                 self._register_resource_connection(server_id, session)
@@ -564,7 +543,7 @@ class McpManager:
                 session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
                 await _open_mcp_session(session)
 
-                tools_result = await session.list_tools()
+                discovered = await session.list_tools()
             except BaseException:
                 # Close the half-open transport here, in the task that entered
                 # it. Left for the garbage collector, its AnyIO cancel scope is
@@ -573,14 +552,7 @@ class McpManager:
                 with contextlib.suppress(Exception):
                     await stack.aclose()
                 raise
-            tools = []
-            for tool in tools_result.tools:
-                tools.append({
-                    "name": tool.name,
-                    "description": tool.description or "",
-                    # See stdio connect above — mcp>=2.0 renamed this field.
-                    "input_schema": _resolve_input_schema(tool, name),
-                })
+            tools = _discovered_tools(discovered, name)
 
             self._sessions[server_id] = session
             self._register_resource_connection(server_id, session)
@@ -689,7 +661,6 @@ class McpManager:
         for sid in ids:
             await self.disconnect_server(sid)
 
-
     async def connect_all_enabled(self):
         db = SessionLocal()
         try:
@@ -703,7 +674,6 @@ class McpManager:
             await asyncio.gather(*tasks)
         finally:
             db.close()
-
 
     async def _connect_with_timeout(self, srv):
         args = json.loads(srv.args) if srv.args else []
@@ -761,11 +731,6 @@ class McpManager:
         finally:
             db.close()
 
-    def _disabled_tool_names_for_server(self, server_id: str) -> Set[str]:
-        """Return the current DB-backed disabled tool names for one MCP server."""
-        _enabled, disabled = self._load_server_dispatch_policy(server_id)
-        return disabled
-
     def _dispatch_block_reason(self, server_id: str, tool_name: str, qualified_name: str) -> Optional[str]:
         """Return an error reason if dispatch must be blocked, else None (fail closed on DB errors)."""
         try:
@@ -779,10 +744,6 @@ class McpManager:
             return f"MCP tool is disabled: {qualified_name}"
         return None
 
-    def _tool_is_disabled_at_dispatch(self, server_id: str, tool_name: str) -> bool:
-        qualified = f"mcp__{server_id}__{tool_name}"
-        return self._dispatch_block_reason(server_id, tool_name, qualified) is not None
-
     def _register_resource_connection(self, server_id, session):
         from uuid import uuid4
         endpoint = self._resource_endpoints.get(server_id)
@@ -791,6 +752,7 @@ class McpManager:
                                                      self._resource_owners.get(server_id, ""))
 
     def resource_identity(self, qualified_name):
+        from src.agent_runtime.remote_resources import configuration_incarnation
         from src.agent_runtime.resources import ExternalResource
         parts = qualified_name.split("__", 2)
         if len(parts) != 3 or parts[0] != "mcp" or not parts[1] or not parts[2]:
@@ -807,8 +769,10 @@ class McpManager:
                 or self._resource_owners.get(server, "") != record[3]
                 or not any(row.get("name") == tool for row in self._tools.get(server, []))):
             return None
+        # A credential-free origin alone cannot identify the configured server.
+        # Keep the opaque configuration identity separate from the connection.
         return ExternalResource("mcp", record[0][0], server, qualified_name, record[1],
-                                owner=record[3])
+                                owner=record[3], configuration_id=configuration_incarnation(record[0]))
 
     async def call_tool(self, qualified_name: str, arguments: Dict) -> Dict:
         """Call an MCP tool by its qualified name (mcp__{server_id}__{tool_name}).
@@ -1195,7 +1159,7 @@ class McpManager:
                     "type": "function",
                     "function": {
                         "name": qualified,
-                        "description": f"[MCP:{label}] {tool['description']}",
+                        "description": f"[MCP:{server_text(label, 200)}] {server_text(tool['description'])}",
                         "parameters": tool.get("input_schema", {"type": "object", "properties": {}}),
                     },
                 }
@@ -1218,6 +1182,7 @@ class McpManager:
                     "description": tool.get("description", ""),
                     "input_schema": tool.get("input_schema") or {},
                     "is_disabled": tool["name"] in disabled,
+                    "reads_only": mcp_tool_declares_reading(tool),
                 })
         return result
 
@@ -1306,23 +1271,6 @@ class McpManager:
         return {"generation": self._generation, "configuration_id": configuration_id,
                 "tools": rows, "rejections": rejections}
 
-    def plan_mode_blocked_mcp(self) -> Tuple[Dict[str, Set[str]], Set[str]]:
-        """Plan mode: block every MCP tool that isn't clearly read-only.
-
-        Returns (disabled_map, qualified_names):
-          - disabled_map: {server_id: {tool_name, ...}} to hide write tools from
-            the prompt/schemas (merged into the existing mcp_disabled_map).
-          - qualified_names: {"mcp__<server>__<tool>", ...} for runtime rejection
-            in execute_tool_block (which matches the qualified name).
-        """
-        disabled_map: Dict[str, Set[str]] = {}
-        qualified: Set[str] = set()
-        for server_id, tools in self._tools.items():
-            for tool in tools:
-                if not mcp_tool_is_readonly(tool):
-                    disabled_map.setdefault(server_id, set()).add(tool["name"])
-                    qualified.add(f"mcp__{server_id}__{tool['name']}")
-        return disabled_map, qualified
 
     @staticmethod
     def is_builtin(server_id: str) -> bool:
@@ -1340,84 +1288,5 @@ class McpManager:
         """Get connection status for a server."""
         return self._connections.get(server_id, {"status": "disconnected"})
 
-    def get_all_statuses(self) -> Dict[str, Dict]:
-        """Get connection statuses for all servers."""
-        return dict(self._connections)
-
     _cached_prompt_desc = None
     _cached_prompt_desc_key = None
-
-    def get_tool_descriptions_for_prompt(
-        self,
-        disabled_map: Optional[Dict[str, set]] = None,
-        allowed_names: Optional[set[str]] = None,
-    ) -> str:
-        """Generate MCP descriptions, optionally limited to selected tools.
-
-        The native schema path already supports per-turn tool selection. Keep
-        this untrusted prose catalog in the same contract; otherwise a model
-        can see and emit a tool that was deliberately removed from its schema.
-        ``allowed_names`` accepts either qualified MCP names or server-local
-        names for callers that still use legacy tool selection.
-        """
-        cache_key = (
-            frozenset((k, frozenset(v)) for k, v in (disabled_map or {}).items()),
-            len(self._tools),
-            self._generation,
-            frozenset(allowed_names) if allowed_names is not None else None,
-        )
-        if self._cached_prompt_desc is not None and self._cached_prompt_desc_key == cache_key:
-            return self._cached_prompt_desc
-        tools = self.get_all_tools(disabled_map)
-        if not tools:
-            return ""
-
-        lines = ["\n\nYou also have access to external MCP tool servers. These tools are called via native function calling:"]
-        by_server = {}
-        for t in tools:
-            # Skip builtin Python servers that are already in the agent prompt.
-            # Email is an exception: it also participates in native MCP schemas,
-            # so the prose catalog must expose the same surface.
-            if self.is_builtin(t["server_id"]) and t["server_id"] not in {"builtin_browser", "email"}:
-                continue
-            if t.get("is_disabled"):
-                continue
-            sn = t["server_name"]
-            if sn not in by_server:
-                by_server[sn] = []
-            by_server[sn].append(t)
-
-        if not by_server:
-            return ""
-
-        for server_name, server_tools in by_server.items():
-            # Include identity (e.g. email address) if available
-            sid = server_tools[0]["server_id"] if server_tools else ""
-            identity = self._connections.get(sid, {}).get("identity", "")
-            label = f"{server_name} ({identity})" if identity else server_name
-            lines.append(f"\n**{label}:**")
-            for t in server_tools:
-                qualified = f"mcp__{t['server_id']}__{t['name']}"
-                if allowed_names is not None and not (
-                    t["name"] in allowed_names or qualified in allowed_names
-                ):
-                    continue
-                # Flatten to a single line first — a multi-line docstring
-                # (e.g. one that documents params as its own "- name: ..."
-                # bullets) would otherwise smuggle embedded newlines into
-                # this one-line-per-tool prompt format, which tool_index.py
-                # re-parses line-by-line and would misread each bullet as a
-                # brand-new top-level tool (colliding "mcp_targetType" IDs).
-                _flat_desc = (t['description'] or '').replace('\n', ' ').replace('\r', ' ')
-                _flat_desc = ' '.join(_flat_desc.split())
-                desc = _flat_desc[:120] + '...' if len(_flat_desc) > 120 else _flat_desc
-                # Include the tool's declared inputs so the model calls it with
-                # real argument names instead of guessing from the description
-                # alone (issue #2509).
-                args_hint = _format_mcp_params(t.get("input_schema"))
-                lines.append(f"  - {t['qualified_name']}: {desc}{args_hint}")
-
-        result = "\n".join(lines)
-        self._cached_prompt_desc = result
-        self._cached_prompt_desc_key = cache_key
-        return result

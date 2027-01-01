@@ -274,6 +274,7 @@ function buildFixture(document) {
     'search',
     'integrations',
     'email',
+    'browser',
     'reminders',
     'appearance',
     'shortcuts',
@@ -416,6 +417,7 @@ function moduleSource(relativePath) {
       'search',
       'integrations',
       'email',
+      'browser',
       'reminders',
       'appearance',
       'shortcuts',
@@ -465,7 +467,7 @@ function moduleSource(relativePath) {
     'Settings registry exposes group membership in sidebar order',
     context.getSettingsPanelsForGroup('communications')
       .map(panel => panel.id)
-      .join(',') === 'integrations,email,reminders',
+      .join(',') === 'integrations,email,browser,reminders',
   );
 
   check(
