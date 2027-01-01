@@ -16,6 +16,7 @@ from enum import Enum
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from fastapi import HTTPException
 from typing import Optional, Dict, List, Tuple
+from src.ajax_model import hide_bare_model
 from src.model_context import get_context_length, DEFAULT_CONTEXT, is_local_endpoint
 from src.model_profiles import is_odysseus_merged_tools_model
 from src.prompt_security import untrusted_context_message
@@ -3070,7 +3071,7 @@ def list_model_ids(
         data = r.json()
         # Some OpenAI-compatible APIs (e.g. Together) return a bare list here.
         items = data if isinstance(data, list) else (data.get("data") or [])
-        model_ids = [m.get("id") for m in items if isinstance(m, dict) and m.get("id")]
+        model_ids = hide_bare_model([m.get("id") for m in items if isinstance(m, dict) and m.get("id")])
         if not model_ids and isinstance(data, dict):
             model_ids = [
                 m.get("name") or m.get("model")
@@ -3507,6 +3508,9 @@ async def _collect_streamed_text(events, model: str) -> tuple[str, str]:
     return strip_think("".join(parts), prompt_echo=False), model
 
 
+SHORT_REPLY_TOKENS = 1024
+
+
 async def llm_call_async(
     url: str,
     model: str,
@@ -3532,6 +3536,10 @@ async def llm_call_async(
     written and the limit applies to silence. That is the default for
     self-hosted servers, where a slow model may well need several minutes.
     """
+    if (thinking_mode is None and not reasoning_effort and 0 < (max_tokens or 0) <= SHORT_REPLY_TOKENS
+            and is_local_endpoint(url)):
+        # A local reasoning model would spend the whole reply on thinking.
+        thinking_mode = "off"
     if stream is None:
         stream = _is_managed_stream_endpoint(url) and not availability_only_transport
     temperature = model_customization.resolve_temperature(url, model, temperature)

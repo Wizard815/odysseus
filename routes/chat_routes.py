@@ -378,13 +378,16 @@ _INVISIBLE_RESPONSE_CHARS = "\u2063\u200b\u200c\u200d\ufeff"
 _CLEAN_V3_ENDPOINT_ALIASES = frozenset({"cleanv3", "preheret"})
 
 
-def _private_browser_service_available() -> bool:
-    """Whether this build can execute real private-browser page actions."""
+def _private_browser_service_available(owner: str | None = None, *, delegated: bool = False) -> bool:
+    """Whether this person's chat can execute real private-browser page actions."""
+    from src import browser_tool
     from src.tool_execution import _legacy_private_browser_enabled
+    from src.tool_security import trusted_full_access
 
-    if not _legacy_private_browser_enabled():
+    if delegated or not _legacy_private_browser_enabled() or not trusted_full_access(owner):
         return False
-    return bool(os.getenv("AGENT_BROWSER_BIN") or shutil.which("agent-browser") or shutil.which("npx"))
+    # The browser tool falls back to npx when the program is not installed.
+    return bool(browser_tool.find() or shutil.which("npx"))
 
 
 def _clean_v3_route_for_model(
@@ -3667,7 +3670,8 @@ def setup_chat_routes(
                 getattr(sess, "model", ""),
                 _effective_tool_schema_mode,
             )
-            _private_browser_available = _private_browser_service_available()
+            _private_browser_available = _private_browser_service_available(
+                owner, delegated=is_delegated_credential(request))
             _private_browser_requested = bool(
                 _explicit_private_browser_intent or _explicit_browser_intent
             )
@@ -4148,6 +4152,8 @@ def setup_chat_routes(
         _delegated_credential = is_delegated_credential(request)
         if _delegated_credential:
             disabled_tools.update(delegated_credential_blocked_tools())
+            # The browser refuses a token at dispatch, so do not offer it either.
+            disabled_tools.add("private_browser")
         # Only disable bash when the caller *explicitly* set it to a falsy
         # value. When unset (None), defer to per-user privilege checks below.
         # Web search is per-turn opt-in: either the chat pre-search setting
@@ -4857,6 +4863,7 @@ def setup_chat_routes(
                 yield f"data: {json.dumps({'type': 'memories_used', 'data': ctx.used_memories})}\n\n"
 
             # Run research as a background task (survives page refresh)
+            _asking_research_questions = False
             if effective_do_research:
                 _r_ep, _r_model, _r_headers = _resolve_research_endpoint(sess)
                 _header_names = sorted(str(k) for k in (_r_headers or ()))
@@ -4880,11 +4887,13 @@ def setup_chat_routes(
                         "The user wants to start deep web research. Before searching, ask 2-3 brief "
                         "clarifying questions to understand exactly what they want to know. For example: "
                         "what aspects matter most, are they comparing to something, what's their context "
-                        "(moving, traveling, curiosity). Be conversational. Keep it short."
+                        "(moving, traveling, curiosity). Be conversational. Keep it short. Do not answer "
+                        "the question itself yet, however simple it is: the research starts after their reply."
                     })
                     if foreground_policy.enabled:
                         getattr(ctx, "route_messages", ctx.messages).insert(0, dict(ctx.messages[0]))
                     _skip_research = True
+                    _asking_research_questions = True
                 else:
                     _skip_research = False
 
@@ -5101,7 +5110,7 @@ def setup_chat_routes(
                     _clear_stream_record()
                     return
                 if not get_setting("image_gen_enabled", True):
-                    yield f'data: {json.dumps({"delta": "Image generation is disabled by the administrator."})}\n\n'
+                    yield f'data: {json.dumps({"delta": "Image generation is switched off. To turn it on: [Open Image Generation settings](#settings-ai--image-generation)"})}\n\n'
                     yield "data: [DONE]\n\n"
                     _clear_stream_record()
                     return
@@ -5225,7 +5234,7 @@ def setup_chat_routes(
                 yield "data: [DONE]\n\n"
                 _clear_stream_record()
                 return
-            elif chat_mode == "chat":
+            elif chat_mode == "chat" or _asking_research_questions:
                 _chat_start = time.time()
                 _answered_by = None  # set if the selected model failed and a fallback answered
                 _requested_model = sess.model
