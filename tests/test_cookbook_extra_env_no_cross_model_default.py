@@ -25,9 +25,9 @@ def test_extra_env_field_does_not_read_cross_model_last_used_fallback():
 
 
 def test_extra_env_field_still_reads_this_models_own_saved_value():
-    assert "svm('extra_env', '')" in _SRC, (
+    assert "svo('extra_env', '')" in _SRC, (
         "The Env field should still default to this model's own saved extra_env "
-        "via svm() — only the cross-model sv() fallback should be excluded."
+        "via svo() — only the cross-model sv() fallback should be excluded."
     )
 
 
@@ -39,7 +39,12 @@ def test_extra_args_field_does_not_read_cross_model_last_used_fallback():
 
 
 def test_extra_args_field_still_reads_this_models_own_saved_value():
-    assert "svm('extra', '')" in _SRC, (
+    assert "svo('extra', '')" in _SRC, (
         "The Extra args field should still default to this model's own saved "
-        "value via svm() — only the cross-model sv() fallback should be excluded."
+        "value via svo() — only the cross-model sv() fallback should be excluded."
     )
+
+
+def test_other_models_values_reach_neither_field():
+    """svo() reads this model's own value, or Ajax's tested default, never the last-used one."""
+    assert "const svo = (k, def) => _isAjax ? svx(k, def) : svm(k, def);" in _SRC

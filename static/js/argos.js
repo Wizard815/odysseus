@@ -8,7 +8,7 @@
 // mcpConnectors.js: there is no central init hook in this codebase for a
 // standalone module, and the panel's markup is always present in index.html.
 
-import uiModule from './ui.js?v=20260916largetoolscroll1';
+import uiModule from './ui.js?v=20261231release104';
 
 const API = '/api/argos';
 
